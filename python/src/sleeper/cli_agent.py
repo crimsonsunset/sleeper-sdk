@@ -23,6 +23,7 @@ Commands added:
   lineup-health    — injury/bye/empty-slot scan for the active week
 
   waivers          — ranked FA pool
+  waiver-sheet     — FAs that raise the best lineup: drop, gain, FAAB bid
   waiver-claim     — submit a waiver claim (preview/execute)
   drop             — drop a player (preview/execute)
   add              — FA add w/ optional drop (preview/execute)
@@ -340,6 +341,20 @@ def cmd_waivers(args) -> None:
         )
         return {"league": ctx["league"]["name"], "candidates": ranked}
     _wrap("waivers", _do, {"username": args.username, "league": args.league, "top": args.top}, args.json)
+
+
+def cmd_waiver_sheet(args) -> None:
+    """Free agents that raise the best lineup, with drop, gain and FAAB bid."""
+    def _do():
+        from sleeper.agent.waiver_sheet import fetch_waiver_sheet
+        return fetch_waiver_sheet(
+            league_id=args.league_id, roster_id=args.roster_id,
+            username=args.username, league_filter=args.league, top=args.top,
+        )
+    _wrap("waiver-sheet", _do, {
+        "username": args.username, "league": args.league,
+        "league_id": args.league_id, "roster_id": args.roster_id, "top": args.top,
+    }, args.json)
 
 
 def cmd_lineup(args) -> None:
@@ -676,6 +691,19 @@ def add_subparsers(subparsers) -> dict:
     p.add_argument("--position-priority", default=None,
                    help="Comma-separated positions in priority order, e.g. RB,WR")
     handlers["waivers"] = cmd_waivers
+
+    p = subparsers.add_parser(
+        "waiver-sheet",
+        help="Free agents that raise your best lineup, with drop, gain and FAAB bid",
+    )
+    p.add_argument("username", nargs="?", default=None,
+                   help="Sleeper username (or pass --league-id and --roster-id)")
+    p.add_argument("--league", help="League name filter")
+    p.add_argument("--league-id", dest="league_id", default=None)
+    p.add_argument("--roster-id", dest="roster_id", type=int, default=None)
+    p.add_argument("--top", type=int, default=10)
+    p.add_argument("--json", action="store_true", help="Emit JSON envelope")
+    handlers["waiver-sheet"] = cmd_waiver_sheet
 
     p = subparsers.add_parser("lineup", help="Current vs optimal starters")
     _common_user_league(p)
