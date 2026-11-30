@@ -201,6 +201,7 @@ def build_sheet(
     stash: Optional[Sequence[SheetPlayer]] = None,
     undroppable: Optional[set[str]] = None,
     top: int = 10,
+    max_per_position: Optional[int] = None,
 ) -> list[WaiverRow]:
     """Rank free agents by how much they raise the best lineup.
 
@@ -216,6 +217,8 @@ def build_sheet(
             sides, so a backup is not credited for weeks the star returns.
         undroppable: Player ids never offered as the drop.
         top: Rows to return.
+        max_per_position: Keep at most this many rows per position, so a
+            bye week at kicker does not fill the sheet with kickers.
     """
     slots = starting_slots(roster_positions)
     weeks = list(weeks)
@@ -253,6 +256,14 @@ def build_sheet(
         rows.append((best[0], best[1], fa, best[2]))
 
     rows.sort(key=lambda r: -r[0])
+    if max_per_position:
+        seen: dict[str, int] = {}
+        capped = []
+        for r in rows:
+            seen[r[2].position] = seen.get(r[2].position, 0) + 1
+            if seen[r[2].position] <= max_per_position:
+                capped.append(r)
+        rows = capped
     out: list[WaiverRow] = []
     for rank, (gain_ros, gain_week, fa, drop) in enumerate(rows[:top], start=1):
         state = waiver_states.get(fa.player_id, "free")

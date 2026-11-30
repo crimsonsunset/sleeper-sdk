@@ -346,7 +346,12 @@ def cmd_waivers(args) -> None:
 def cmd_waiver_sheet(args) -> None:
     """Free agents that raise the best lineup, with drop, gain and FAAB bid."""
     def _do():
-        from sleeper.agent.waiver_sheet import fetch_waiver_sheet
+        from sleeper.agent.waiver_sheet import fetch_external_waiver_sheet, fetch_waiver_sheet
+        if args.external:
+            src = sys.stdin if args.external == "-" else open(args.external)
+            with src:
+                league = json.load(src)
+            return fetch_external_waiver_sheet(league, top=args.top, week=args.week)
         return fetch_waiver_sheet(
             league_id=args.league_id, roster_id=args.roster_id,
             username=args.username, league_filter=args.league, top=args.top, week=args.week,
@@ -354,7 +359,7 @@ def cmd_waiver_sheet(args) -> None:
     _wrap("waiver-sheet", _do, {
         "username": args.username, "league": args.league,
         "league_id": args.league_id, "roster_id": args.roster_id, "top": args.top,
-        "week": args.week,
+        "week": args.week, "external": args.external,
     }, args.json)
 
 
@@ -705,6 +710,9 @@ def add_subparsers(subparsers) -> dict:
     p.add_argument("--top", type=int, default=10)
     p.add_argument("--week", type=int, default=None,
                    help="Target week (default: the week the next waiver run feeds)")
+    p.add_argument("--external", default=None, metavar="FILE",
+                   help="Score a non-Sleeper league from a JSON file ('-' for stdin); "
+                        "see sleeper.agent.waiver_sheet for the shape")
     p.add_argument("--json", action="store_true", help="Emit JSON envelope")
     handlers["waiver-sheet"] = cmd_waiver_sheet
 
