@@ -49,6 +49,10 @@ class SheetPlayer:
     team: Optional[str] = None
     points: Mapping[int, float] = field(default_factory=dict)
     injury_status: Optional[str] = None
+    #: Player page on the league's own platform (Sleeper or Yahoo).
+    link: Optional[str] = None
+    #: Sourced news reason from `analytics.signals.why_text`, shown on the row.
+    why: Optional[dict] = None
 
 
 @dataclass(frozen=True)
@@ -69,10 +73,12 @@ class WaiverRow:
     reason: str
     injury_status: Optional[str] = None
     first_week: Optional[int] = None
+    link: Optional[str] = None
+    why: Optional[dict] = None
 
     def to_dict(self) -> dict:
         out = asdict(self)
-        for key in ("bid", "injury_status"):
+        for key in ("bid", "injury_status", "link", "why"):
             if out[key] is None:
                 del out[key]
         return out
@@ -346,6 +352,7 @@ def build_sheet(
             gain_week=round(gain_week, 1), gain_ros=round(gain_ros, 1), bid=bid,
             trending=fa.player_id in trending, reason=reason,
             injury_status=fa.injury_status, first_week=first_week,
+            link=fa.link, why=fa.why,
         ))
     return out
 

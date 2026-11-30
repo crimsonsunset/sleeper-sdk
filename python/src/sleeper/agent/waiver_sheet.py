@@ -19,8 +19,15 @@ External league JSON:
       "budget_remaining": null,
       "roster": [{"name": "...", "position": "QB", "team": "GB", "status": ""}],
       "free_agents": [{"name": "...", "position": "RB", "team": "NYG",
-                       "waiver": false}]
+                       "waiver": false, "playerKey": "470.p.32417"}]
     }
+
+`playerKey` is optional. When present on a Yahoo row, the sheet links that
+player to his Yahoo page; otherwise it links to his Sleeper page.
+
+Both entry points take optional `signals` (see `analytics.signals`): sourced
+news facts that zero injured weeks, scale role changes, and add players who
+step up to the pool.
 """
 from __future__ import annotations
 
@@ -34,6 +41,7 @@ from sleeper.analytics.external_scoring import (
     yahoo_scoring_settings,
 )
 from sleeper.analytics.name_match import Candidate, NameIndex
+from sleeper.analytics.signals import PlayerNews, apply_to_points, parse_signals, why_text
 from sleeper.analytics.start_sit import build_candidate
 from sleeper.analytics.waiver_sheet import SheetPlayer, build_plan, build_sheet, waiver_state
 from sleeper.client import SleeperClient
@@ -125,19 +133,48 @@ def _points_by_week(ctx: Mapping[str, Any], scoring: Mapping[str, float]) -> dic
     return points
 
 
-def _sheet_player(ctx: Mapping[str, Any], points: Mapping[str, dict], pid: str) -> Optional[SheetPlayer]:
+def sleeper_player_url(player_id: str, name: str) -> str:
+    """Sleeper's public player page, e.g. sleeper.com/nfl/players/caleb-douglas-13296."""
+    slug = "-".join("".join(ch for ch in w.lower() if ch.isalnum()) for w in name.split())
+    slug = "-".join(part for part in slug.split("-") if part)
+    return f"https://sleeper.com/nfl/players/{slug}-{player_id}" if slug else f"https://sleeper.com/nfl/players/{player_id}"
+
+
+def yahoo_player_url(player_key: str) -> Optional[str]:
+    """Yahoo's player page from a key like `470.p.32417`. None when the key has no player id."""
+    pid = str(player_key).rsplit(".p.", 1)[-1] if ".p." in str(player_key) else ""
+    return f"https://sports.yahoo.com/nfl/players/{pid}/" if pid.isdigit() else None
+
+
+def _sheet_player(ctx: Mapping[str, Any], points: Mapping[str, dict], pid: str,
+                  news: Optional[Mapping[str, PlayerNews]] = None,
+                  link: Optional[str] = None) -> Optional[SheetPlayer]:
     p = ctx["players"].get(pid)
     if p is None or p.position not in SHEET_POSITIONS:
         return None
     name = getattr(p, "full_name", None) or " ".join(x for x in (p.first_name, p.last_name) if x)
+    name = name or pid
+    mine = (news or {}).get(pid)
     return SheetPlayer(
-        player_id=pid, name=name or pid, position=p.position, team=p.team,
-        points=points.get(pid, {}), injury_status=getattr(p, "injury_status", None),
+        player_id=pid, name=name, position=p.position, team=p.team,
+        points=apply_to_points(points.get(pid, {}), mine, p.position, ctx["weeks"]),
+        injury_status=getattr(p, "injury_status", None),
+        link=link or sleeper_player_url(pid, name), why=why_text(mine),
     )
 
 
+def _with_step_ups(points: Mapping[str, dict], news: Mapping[str, PlayerNews]) -> dict[str, dict]:
+    """Points keyed by player, plus an empty entry for anyone news says is stepping up,
+    so he is considered even when Sleeper projects nothing for him."""
+    out = dict(points)
+    for pid, n in news.items():
+        if n.steps_up and pid not in out:
+            out[pid] = {}
+    return out
+
+
 def _finish(ctx, *, header: dict, roster, pool, stash, roster_positions, budget_remaining,
-            states, top: int, unmatched: list) -> dict:
+            states, top: int, unmatched: list, signal_count: int = 0) -> dict:
     rows = build_sheet(
         roster, pool, roster_positions, ctx["weeks"],
         budget_remaining=budget_remaining, waiver_states=states,
@@ -152,6 +189,7 @@ def _finish(ctx, *, header: dict, roster, pool, stash, roster_positions, budget_
         "rows": [r.to_dict() for r in rows],
         "plan": plan,
         "unmatched": unmatched,
+        "signals_used": signal_count,
     }
 
 
@@ -168,12 +206,14 @@ async def afetch_waiver_sheet(
     top: int = 10,
     week: Optional[int] = None,
     today: Optional[str] = None,
+    signals: Optional[list] = None,
 ) -> dict:
     """Build the waiver sheet for one Sleeper team.
 
     Pass `league_id` and `roster_id`, or `username` (plus `league_filter` when
     the user has several leagues). `week` overrides the target week; by
     default it is the week the next waiver run feeds (see `sheet_week`).
+    `signals` are sourced news facts (`analytics.signals`) applied to points.
     """
     from sleeper.agent.helpers import _resolve_user_and_league
 
@@ -198,12 +238,14 @@ async def afetch_waiver_sheet(
         transactions = await client.leagues.get_transactions(league_id, max(1, lock_week - 1))
         transactions += await client.leagues.get_transactions(league_id, lock_week)
 
-    points = _points_by_week(ctx, league.scoring_settings or {})
+    news = parse_signals(signals or [])
+    points = _with_step_ups(_points_by_week(ctx, league.scoring_settings or {}), news)
     reserve = set(mine.reserve or [])
-    roster = [sp for pid in mine.players if pid not in reserve and (sp := _sheet_player(ctx, points, pid))]
-    stash = [sp for pid in reserve if (sp := _sheet_player(ctx, points, pid))]
+    roster = [sp for pid in mine.players
+              if pid not in reserve and (sp := _sheet_player(ctx, points, pid, news))]
+    stash = [sp for pid in reserve if (sp := _sheet_player(ctx, points, pid, news))]
     rostered = {pid for r in rosters for pid in (r.players or [])}
-    pool = [sp for pid in points if pid not in rostered and (sp := _sheet_player(ctx, points, pid))]
+    pool = [sp for pid in points if pid not in rostered and (sp := _sheet_player(ctx, points, pid, news))]
 
     settings = league.settings or {}
     clear_days = int(settings.get("waiver_clear_days") or 2)
@@ -241,6 +283,7 @@ async def afetch_waiver_sheet(
                 "roster_id": mine.roster_id},
         roster=roster, pool=pool, stash=stash, roster_positions=league.roster_positions or [],
         budget_remaining=budget_remaining, states=states, top=top, unmatched=[],
+        signal_count=sum(len(n.signals) for n in news.values()),
     )
 
 
@@ -262,6 +305,7 @@ async def afetch_external_waiver_sheet(
     top: int = 10,
     week: Optional[int] = None,
     today: Optional[str] = None,
+    signals: Optional[list] = None,
 ) -> dict:
     """Waiver sheet for a non-Sleeper league described as JSON (see module docstring)."""
     async with SleeperClient() as client:
@@ -272,6 +316,7 @@ async def afetch_external_waiver_sheet(
     if not scoring:
         raise ValueError("League JSON has no stat_modifiers to score with")
     roster_positions = yahoo_roster_positions(league.get("roster_slots") or "")
+    news = parse_signals(signals or [])
     points = _points_by_week(ctx, scoring)
 
     index = NameIndex.build(
@@ -288,7 +333,8 @@ async def afetch_external_waiver_sheet(
             unmatched.append({"name": row.get("name"), "position": row.get("position"),
                               "team": row.get("team"), "source": source, "reason": why})
             return None
-        return _sheet_player(ctx, points, pid)
+        link = yahoo_player_url(row["playerKey"]) if row.get("playerKey") else None
+        return _sheet_player(ctx, points, pid, news, link)
 
     roster: list[SheetPlayer] = []
     stash: list[SheetPlayer] = []
@@ -314,6 +360,7 @@ async def afetch_external_waiver_sheet(
         header={"platform": league.get("platform") or "external", "league": league.get("league")},
         roster=roster, pool=pool, stash=stash, roster_positions=roster_positions,
         budget_remaining=budget, states=states, top=top, unmatched=unmatched,
+        signal_count=sum(len(n.signals) for n in news.values()),
     )
     if unmapped_stats:
         out["unmapped_stats"] = unmapped_stats

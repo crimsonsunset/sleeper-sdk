@@ -347,19 +347,26 @@ def cmd_waiver_sheet(args) -> None:
     """Free agents that raise the best lineup, with drop, gain and FAAB bid."""
     def _do():
         from sleeper.agent.waiver_sheet import fetch_external_waiver_sheet, fetch_waiver_sheet
+        signals = None
+        if args.signals:
+            with open(args.signals) as fh:
+                signals = json.load(fh)
         if args.external:
             src = sys.stdin if args.external == "-" else open(args.external)
             with src:
                 league = json.load(src)
-            return fetch_external_waiver_sheet(league, top=args.top, week=args.week)
+            # One stdin: the relay puts signals inside the league JSON when it pipes it.
+            signals = signals if signals is not None else league.get("signals")
+            return fetch_external_waiver_sheet(league, top=args.top, week=args.week, signals=signals)
         return fetch_waiver_sheet(
             league_id=args.league_id, roster_id=args.roster_id,
             username=args.username, league_filter=args.league, top=args.top, week=args.week,
+            signals=signals,
         )
     _wrap("waiver-sheet", _do, {
         "username": args.username, "league": args.league,
         "league_id": args.league_id, "roster_id": args.roster_id, "top": args.top,
-        "week": args.week, "external": args.external,
+        "week": args.week, "external": args.external, "signals": args.signals,
     }, args.json)
 
 
@@ -713,6 +720,9 @@ def add_subparsers(subparsers) -> dict:
     p.add_argument("--external", default=None, metavar="FILE",
                    help="Score a non-Sleeper league from a JSON file ('-' for stdin); "
                         "see sleeper.agent.waiver_sheet for the shape")
+    p.add_argument("--signals", default=None, metavar="FILE",
+                   help="News signals JSON list (see sleeper.analytics.signals). With "
+                        "--external, a 'signals' key in the league JSON works too")
     p.add_argument("--json", action="store_true", help="Emit JSON envelope")
     handlers["waiver-sheet"] = cmd_waiver_sheet
 
