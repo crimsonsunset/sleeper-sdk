@@ -112,3 +112,21 @@ def test_player_urls():
     assert sleeper_player_url("4017", "Ja'Marr Chase") == "https://sleeper.com/nfl/players/jamarr-chase-4017"
     assert yahoo_player_url("470.p.32417") == "https://sports.yahoo.com/nfl/players/32417/"
     assert yahoo_player_url("garbage") is None
+
+
+class _P:
+    def __init__(self, name, pos, team):
+        self.full_name, self.position, self.team = name, pos, team
+
+
+def test_signals_without_ids_are_resolved_by_name():
+    from sleeper.agent.waiver_sheet import resolve_signals
+    ctx = {"players": {"13311": _P("Josh Cameron", "WR", "JAX"), "8122": _P("Zonovan Knight", "RB", "ARI")}}
+    resolved, unmatched = resolve_signals(ctx, [
+        {"name": "Josh Cameron", "team": "JAX", "kind": "steps_up"},
+        {"name": "Bam Knight", "team": "ARI", "position": "RB", "kind": "out"},
+        {"player_id": "999", "name": "Has Id", "kind": "buzz"},
+        {"name": "Nobody Real", "kind": "buzz", "source": "reddit"},
+    ])
+    assert [s["player_id"] for s in resolved] == ["13311", "8122", "999"]
+    assert unmatched == [{"name": "Nobody Real", "team": None, "source": "reddit", "reason": "no player with that name"}]

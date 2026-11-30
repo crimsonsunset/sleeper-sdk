@@ -163,6 +163,37 @@ def _sheet_player(ctx: Mapping[str, Any], points: Mapping[str, dict], pid: str,
     )
 
 
+def _name_index(ctx: Mapping[str, Any]) -> NameIndex:
+    return NameIndex.build(
+        Candidate(player_id=pid, name=getattr(p, "full_name", None) or "", position=p.position or "",
+                  team=p.team, active=bool(p.team))
+        for pid, p in ctx["players"].items()
+        if p.position in SHEET_POSITIONS
+    )
+
+
+def resolve_signals(ctx: Mapping[str, Any], signals: Optional[list],
+                    index: Optional[NameIndex] = None) -> tuple[list[dict], list[dict]]:
+    """Give every signal a Sleeper id. Articles name players; the matcher that resolves Yahoo
+    names resolves these too. Returns (signals with ids, names that matched nobody)."""
+    if not signals:
+        return [], []
+    index = index or _name_index(ctx)
+    resolved: list[dict] = []
+    unmatched: list[dict] = []
+    for s in signals:
+        if s.get("player_id"):
+            resolved.append(s)
+            continue
+        pid, why = index.resolve(s.get("name") or "", s.get("position") or "", s.get("team") or "")
+        if pid is None:
+            unmatched.append({"name": s.get("name"), "team": s.get("team"), "source": s.get("source"),
+                              "reason": why})
+            continue
+        resolved.append({**s, "player_id": pid})
+    return resolved, unmatched
+
+
 def _with_step_ups(points: Mapping[str, dict], news: Mapping[str, PlayerNews]) -> dict[str, dict]:
     """Points keyed by player, plus an empty entry for anyone news says is stepping up,
     so he is considered even when Sleeper projects nothing for him."""
@@ -174,7 +205,8 @@ def _with_step_ups(points: Mapping[str, dict], news: Mapping[str, PlayerNews]) -
 
 
 def _finish(ctx, *, header: dict, roster, pool, stash, roster_positions, budget_remaining,
-            states, top: int, unmatched: list, signal_count: int = 0) -> dict:
+            states, top: int, unmatched: list, signal_count: int = 0,
+            signals_unmatched: Optional[list] = None) -> dict:
     rows = build_sheet(
         roster, pool, roster_positions, ctx["weeks"],
         budget_remaining=budget_remaining, waiver_states=states,
@@ -190,6 +222,10 @@ def _finish(ctx, *, header: dict, roster, pool, stash, roster_positions, budget_
         "plan": plan,
         "unmatched": unmatched,
         "signals_used": signal_count,
+        "signals_unmatched": signals_unmatched or [],
+        # Who is on the team, so a news reader can watch them too.
+        "roster": [{"player_id": p.player_id, "name": p.name, "position": p.position, "team": p.team}
+                   for p in list(roster) + list(stash)],
     }
 
 
@@ -238,7 +274,8 @@ async def afetch_waiver_sheet(
         transactions = await client.leagues.get_transactions(league_id, max(1, lock_week - 1))
         transactions += await client.leagues.get_transactions(league_id, lock_week)
 
-    news = parse_signals(signals or [])
+    resolved, sig_unmatched = resolve_signals(ctx, signals)
+    news = parse_signals(resolved)
     points = _with_step_ups(_points_by_week(ctx, league.scoring_settings or {}), news)
     reserve = set(mine.reserve or [])
     roster = [sp for pid in mine.players
@@ -283,7 +320,7 @@ async def afetch_waiver_sheet(
                 "roster_id": mine.roster_id},
         roster=roster, pool=pool, stash=stash, roster_positions=league.roster_positions or [],
         budget_remaining=budget_remaining, states=states, top=top, unmatched=[],
-        signal_count=sum(len(n.signals) for n in news.values()),
+        signal_count=sum(len(n.signals) for n in news.values()), signals_unmatched=sig_unmatched,
     )
 
 
@@ -316,15 +353,10 @@ async def afetch_external_waiver_sheet(
     if not scoring:
         raise ValueError("League JSON has no stat_modifiers to score with")
     roster_positions = yahoo_roster_positions(league.get("roster_slots") or "")
-    news = parse_signals(signals or [])
-    points = _points_by_week(ctx, scoring)
-
-    index = NameIndex.build(
-        Candidate(player_id=pid, name=getattr(p, "full_name", None) or "", position=p.position or "",
-                  team=p.team, active=bool(p.team))
-        for pid, p in ctx["players"].items()
-        if p.position in SHEET_POSITIONS
-    )
+    index = _name_index(ctx)
+    resolved, sig_unmatched = resolve_signals(ctx, signals, index)
+    news = parse_signals(resolved)
+    points = _with_step_ups(_points_by_week(ctx, scoring), news)
     unmatched: list[dict] = []
 
     def match(row: Mapping[str, Any], source: str) -> Optional[SheetPlayer]:
@@ -360,7 +392,7 @@ async def afetch_external_waiver_sheet(
         header={"platform": league.get("platform") or "external", "league": league.get("league")},
         roster=roster, pool=pool, stash=stash, roster_positions=roster_positions,
         budget_remaining=budget, states=states, top=top, unmatched=unmatched,
-        signal_count=sum(len(n.signals) for n in news.values()),
+        signal_count=sum(len(n.signals) for n in news.values()), signals_unmatched=sig_unmatched,
     )
     if unmapped_stats:
         out["unmapped_stats"] = unmapped_stats
