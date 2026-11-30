@@ -24,6 +24,7 @@ Commands added:
 
   waivers          — ranked FA pool
   waiver-sheet     — FAs that raise the best lineup: drop, gain, FAAB bid
+  usage-deltas     — snap/opportunity-share risers and fallers as news signals
   waiver-claim     — submit a waiver claim (preview/execute)
   drop             — drop a player (preview/execute)
   add              — FA add w/ optional drop (preview/execute)
@@ -368,6 +369,23 @@ def cmd_waiver_sheet(args) -> None:
         "league_id": args.league_id, "roster_id": args.roster_id, "top": args.top,
         "week": args.week, "external": args.external, "signals": args.signals,
     }, args.json)
+
+
+def cmd_usage_deltas(args) -> None:
+    """Usage risers and fallers vs each player's own average, as signals."""
+    def _do():
+        from sleeper.analytics.usage import load_usage, risers_and_fallers, usage_deltas, usage_signals
+        rows, last = load_usage(args.season, args.week)
+        deltas = usage_deltas(rows, last, recent=args.recent)
+        up, down = risers_and_fallers(deltas, args.top)
+        target = [last + 1 + i for i in range(args.ahead)]
+        return {
+            "season": args.season, "last_week": last, "target_weeks": target,
+            "risers": [d.as_dict() for d in up], "fallers": [d.as_dict() for d in down],
+            "signals": usage_signals(deltas, target, args.top),
+        }
+    _wrap("usage-deltas", _do, {"season": args.season, "week": args.week, "recent": args.recent,
+                                "top": args.top, "ahead": args.ahead}, args.json)
 
 
 def cmd_lineup(args) -> None:
@@ -725,6 +743,18 @@ def add_subparsers(subparsers) -> dict:
                         "--external, a 'signals' key in the league JSON works too")
     p.add_argument("--json", action="store_true", help="Emit JSON envelope")
     handlers["waiver-sheet"] = cmd_waiver_sheet
+
+    p = subparsers.add_parser(
+        "usage-deltas",
+        help="Snap and opportunity-share risers and fallers (needs sleeper-sdk[nfl-data])",
+    )
+    p.add_argument("--season", type=int, required=True)
+    p.add_argument("--week", type=int, default=None, help="Last week to read (default: latest with data)")
+    p.add_argument("--recent", type=int, default=1, help="Latest weeks compared against the earlier average")
+    p.add_argument("--top", type=int, default=15, help="Risers and fallers each")
+    p.add_argument("--ahead", type=int, default=2, help="Weeks after the last one the signals cover")
+    p.add_argument("--json", action="store_true", help="Emit JSON envelope")
+    handlers["usage-deltas"] = cmd_usage_deltas
 
     p = subparsers.add_parser("lineup", help="Current vs optimal starters")
     _common_user_league(p)
