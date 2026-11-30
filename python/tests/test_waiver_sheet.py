@@ -1,9 +1,11 @@
 """Waiver sheet math: lineup delta, drop choice, bids, waiver-held state."""
 from sleeper.agent.helpers import optimal_lineup
+from sleeper.agent.waiver_sheet import sheet_week
 from sleeper.analytics.waiver_sheet import (
     DAY_MS,
     SheetPlayer,
     best_lineup_total,
+    build_plan,
     build_sheet,
     faab_bid,
     waiver_state,
@@ -158,3 +160,33 @@ def test_team_kicked_off_since_last_run_is_waiver_held():
                         now_ms=now, last_waiver_run_ms=run, clear_days=2) == "locked"
     assert waiver_state(dropped_at_ms=None, team_kickoff_ms=6 * DAY_MS, team_on_bye=False,
                         now_ms=now, last_waiver_run_ms=run, clear_days=2) == "free"
+
+
+WEEK12 = [{"date": "2026-11-26", "status": "complete"}] + [
+    {"date": "2026-11-29", "status": "complete"}] * 13 + [{"date": "2026-11-30", "status": "pre_game"}]
+
+
+def test_sheet_targets_next_week_once_sunday_has_passed():
+    assert sheet_week(12, WEEK12, "2026-11-29") == 12
+    assert sheet_week(12, WEEK12, "2026-11-30") == 13
+    assert sheet_week(12, [{"date": "2026-11-29", "status": "complete"}], "2026-11-29") == 13
+
+
+def test_injured_player_bid_is_halved_and_reason_says_when_he_is_back():
+    hurt = sp("wr9", "WR", 0, 14, injury_status="IR")
+    healthy = sp("wr8", "WR", 0, 14)
+    rows = build_sheet(full_roster(), [hurt, healthy], SUPERFLEX, W, budget_remaining=185,
+                       waiver_states={"wr9": "waivers", "wr8": "waivers"})
+    by = {r.player_id: r for r in rows}
+    assert by["wr9"].bid["preferred"] < by["wr8"].bid["preferred"]
+    assert by["wr9"].first_week == 14
+    assert "back week 14" in by["wr9"].reason
+
+
+def test_plan_never_reuses_a_drop_and_stops_when_gains_run_out():
+    pool = [sp("rb9", "RB", 12, 12), sp("wr9", "WR", 12, 12), sp("te9", "TE", 9, 9)]
+    plan = build_plan(full_roster(), pool, SUPERFLEX, W)
+    drops = [m["drop_id"] for m in plan]
+    assert len(drops) == len(set(drops))
+    assert all(m["gain_ros"] >= 3 for m in plan)
+    assert plan[0]["add_id"] in {"rb9", "wr9"}

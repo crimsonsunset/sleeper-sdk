@@ -26,6 +26,10 @@ from sleeper.analytics.league_model import SLOT_ELIGIBILITY, starting_slots, slo
 #: Gains at or below this are noise and never make the sheet.
 MIN_GAIN = 0.15
 
+#: A plan move must gain at least this much, so it never churns the roster
+#: (or drops a backup QB) for a point or two.
+MIN_PLAN_GAIN = 3.0
+
 #: nfl-fantasy-optimizer scales per-game lineup gain to dollars by this.
 BID_PER_POINT = 9
 
@@ -63,11 +67,14 @@ class WaiverRow:
     bid: Optional[dict]
     trending: bool
     reason: str
+    injury_status: Optional[str] = None
+    first_week: Optional[int] = None
 
     def to_dict(self) -> dict:
         out = asdict(self)
-        if out["bid"] is None:
-            del out["bid"]
+        for key in ("bid", "injury_status"):
+            if out[key] is None:
+                del out[key]
         return out
 
 
@@ -131,6 +138,55 @@ def waiver_state(
 
 def _games_left(p: SheetPlayer, weeks: Sequence[int]) -> int:
     return max(1, sum(1 for w in weeks if p.points.get(w, 0.0) > 0))
+
+
+def build_plan(
+    roster: Sequence[SheetPlayer],
+    pool: Sequence[SheetPlayer],
+    roster_positions: Sequence[str],
+    weeks: Sequence[int],
+    *,
+    waiver_states: Optional[Mapping[str, str]] = None,
+    stash: Optional[Sequence[SheetPlayer]] = None,
+    undroppable: Optional[set[str]] = None,
+    max_moves: int = 3,
+    candidates: int = 25,
+) -> list[dict]:
+    """Moves to make together, each building on the last.
+
+    The per-player sheet scores every add against today's roster, so two rows
+    can name the same drop. This greedy pass applies the best move, then
+    re-scores the rest against the new roster, so a second move never reuses
+    a drop and a need already filled stops counting. Stops when no move gains.
+
+    Only the top `candidates` free agents from a first pass are re-scored, to
+    keep the run fast.
+    """
+    waiver_states = waiver_states or {}
+    undroppable = set(undroppable or ())
+    shortlist = [r.player_id for r in build_sheet(
+        roster, pool, roster_positions, weeks,
+        waiver_states=waiver_states, stash=stash, undroppable=undroppable, top=candidates,
+    )]
+    by_id = {p.player_id: p for p in pool}
+    remaining = [by_id[pid] for pid in shortlist]
+    current = list(roster)
+    moves: list[dict] = []
+    for _ in range(max_moves):
+        rows = build_sheet(
+            current, remaining, roster_positions, weeks,
+            waiver_states=waiver_states, stash=stash, undroppable=undroppable, top=1,
+        )
+        if not rows or rows[0].gain_ros < MIN_PLAN_GAIN:
+            break
+        row = rows[0]
+        moves.append({"add": row.name, "add_id": row.player_id, "drop": row.drop,
+                      "drop_id": row.drop_id, "gain_week": row.gain_week,
+                      "gain_ros": row.gain_ros, "waiver_state": row.waiver_state})
+        current = [p for p in current if p.player_id != row.drop_id] + [by_id[row.player_id]]
+        undroppable.add(row.player_id)
+        remaining = [p for p in remaining if p.player_id != row.player_id]
+    return moves
 
 
 def build_sheet(
@@ -202,15 +258,23 @@ def build_sheet(
         state = waiver_states.get(fa.player_id, "free")
         action = "claim" if state == "waivers" else "free-add"
         per_game = gain_ros / _games_left(fa, weeks)
+        if fa.injury_status:
+            # ponytail: halve the bid on anyone carrying an injury tag; return
+            # dates slip. A real model would weight by designation.
+            per_game /= 2
         bid = faab_bid(per_game, budget_remaining) if action == "claim" and budget_remaining is not None else None
+        first_week = next((w for w in weeks if fa.points.get(w, 0.0) > 0), None)
         if gain_week > 0:
             reason = f"starts in week {this_week} (+{gain_week:.1f})"
+        elif fa.injury_status and first_week:
+            reason = f"{fa.injury_status}, projected back week {first_week} (+{gain_ros:.1f} from then)"
         else:
-            reason = f"sits in week {this_week}, starts later (+{gain_ros:.1f} over {len(weeks)} weeks)"
+            reason = f"starts from week {first_week} (+{gain_ros:.1f} over {len(weeks)} weeks)"
         out.append(WaiverRow(
             rank=rank, player_id=fa.player_id, name=fa.name, position=fa.position, team=fa.team,
             action=action, waiver_state=state, drop=drop.name, drop_id=drop.player_id,
             gain_week=round(gain_week, 1), gain_ros=round(gain_ros, 1), bid=bid,
             trending=fa.player_id in trending, reason=reason,
+            injury_status=fa.injury_status, first_week=first_week,
         ))
     return out

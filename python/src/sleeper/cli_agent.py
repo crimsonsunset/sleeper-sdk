@@ -349,11 +349,12 @@ def cmd_waiver_sheet(args) -> None:
         from sleeper.agent.waiver_sheet import fetch_waiver_sheet
         return fetch_waiver_sheet(
             league_id=args.league_id, roster_id=args.roster_id,
-            username=args.username, league_filter=args.league, top=args.top,
+            username=args.username, league_filter=args.league, top=args.top, week=args.week,
         )
     _wrap("waiver-sheet", _do, {
         "username": args.username, "league": args.league,
         "league_id": args.league_id, "roster_id": args.roster_id, "top": args.top,
+        "week": args.week,
     }, args.json)
 
 
@@ -702,6 +703,8 @@ def add_subparsers(subparsers) -> dict:
     p.add_argument("--league-id", dest="league_id", default=None)
     p.add_argument("--roster-id", dest="roster_id", type=int, default=None)
     p.add_argument("--top", type=int, default=10)
+    p.add_argument("--week", type=int, default=None,
+                   help="Target week (default: the week the next waiver run feeds)")
     p.add_argument("--json", action="store_true", help="Emit JSON envelope")
     handlers["waiver-sheet"] = cmd_waiver_sheet
 

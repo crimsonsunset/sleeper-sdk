@@ -12,7 +12,7 @@ from typing import Optional
 
 from sleeper.analytics.start_sit import build_candidate
 from sleeper.enrichment.projections import score_projection
-from sleeper.analytics.waiver_sheet import SheetPlayer, build_sheet, waiver_state
+from sleeper.analytics.waiver_sheet import SheetPlayer, build_plan, build_sheet, waiver_state
 from sleeper.client import SleeperClient
 
 #: Last fantasy week counted in rest-of-season gain (Sleeper playoffs end week 17).
@@ -20,10 +20,35 @@ LAST_WEEK = 17
 TRENDING_LIMIT = 50
 TRENDING_HOURS = 48
 SHEET_POSITIONS = ("QB", "RB", "WR", "TE", "K", "DEF")
+#: Tags that still mean "not playing" a week later.
+LONG_ABSENCE = frozenset({"IR", "PUP", "NA", "Suspended"})
 
 
 def _now_ms() -> int:
     return int(datetime.now(timezone.utc).timestamp() * 1000)
+
+
+def _today() -> str:
+    """Today's date in US Eastern terms, which is how the NFL schedule is dated."""
+    from zoneinfo import ZoneInfo
+    return datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+
+
+def sheet_week(lock_week: int, lock_games: list[dict], today: str) -> int:
+    """The week the next waiver run feeds.
+
+    Sleeper keeps `state.week` on the current week until Monday night ends,
+    but waivers run Wednesday for next week. Once the week's main slate date
+    (the date most of its games share, i.e. Sunday) has passed, or every game
+    is final, the sheet is about next week.
+    """
+    if not lock_games:
+        return lock_week
+    dates = [g.get("date") or "" for g in lock_games]
+    main_date = max(set(dates), key=dates.count)
+    if all(g.get("status") == "complete" for g in lock_games) or today > main_date:
+        return lock_week + 1
+    return lock_week
 
 
 def _kickoff_ms(date: str) -> int:
@@ -38,11 +63,14 @@ async def afetch_waiver_sheet(
     username: Optional[str] = None,
     league_filter: Optional[str] = None,
     top: int = 10,
+    week: Optional[int] = None,
+    today: Optional[str] = None,
 ) -> dict:
     """Build the waiver sheet for one Sleeper team.
 
     Pass `league_id` and `roster_id`, or `username` (plus `league_filter` when
-    the user has several leagues).
+    the user has several leagues). `week` overrides the target week; by
+    default it is the week the next waiver run feeds (see `sheet_week`).
     """
     from sleeper.agent.helpers import _resolve_user_and_league
 
@@ -67,10 +95,7 @@ async def afetch_waiver_sheet(
         season, lock_week = str(state.season), int(state.week)
         schedule = await client.projections.get_schedule(season)
         lock_games = [g for g in schedule if int(g.get("week") or 0) == lock_week]
-        # Once every game of Sleeper's current week is final (Tuesday), the
-        # sheet is about next week; the finished week still drives lock state.
-        this_week = lock_week + 1 if lock_games and all(
-            g.get("status") == "complete" for g in lock_games) else lock_week
+        this_week = week or sheet_week(lock_week, lock_games, today or _today())
         weeks = list(range(this_week, LAST_WEEK + 1))
         players = await client.get_all_players()
         week_projs = await asyncio.gather(*(
@@ -84,14 +109,20 @@ async def afetch_waiver_sheet(
     points: dict[str, dict[int, float]] = {}
     for week, projs in zip(weeks, week_projs):
         for proj in projs:
-            if week == this_week:
+            if week == lock_week:
+                # Games still to play this week: today's injury tag is for them.
                 cand = build_candidate(proj, scoring)
                 if cand.available:
                     points.setdefault(proj.player_id, {})[week] = cand.projected_points
+            elif week == this_week and proj.injury_status in LONG_ABSENCE:
+                # Next week: last week's Out/Doubtful says nothing yet, but IR does.
+                continue
             elif proj.has_projection and not proj.is_bye and proj.team:
-                # Sleeper stamps today's injury tag on every future week, so a
-                # one-week Out would zero the whole season. Later weeks trust
-                # the projection itself, which Sleeper drops for long absences.
+                # Sleeper stamps today's injury tag on every future week, so it
+                # cannot be trusted past this week. Its projections can: it
+                # publishes none while a player is expected out (A.J. Brown,
+                # IR, resumes week 13; Spears week 15), so a week with a
+                # projection is a week he is expected to play.
                 points.setdefault(proj.player_id, {})[week] = score_projection(proj, scoring).points
 
     def sheet_player(pid: str) -> Optional[SheetPlayer]:
@@ -146,6 +177,10 @@ async def afetch_waiver_sheet(
         budget_remaining=budget_remaining, waiver_states=states,
         trending={t.player_id for t in trending}, stash=stash, top=top,
     )
+    plan = build_plan(
+        roster, pool, league.roster_positions or [], weeks,
+        waiver_states=states, stash=stash,
+    )
     return {
         "platform": "sleeper",
         "league": league.name,
@@ -155,6 +190,7 @@ async def afetch_waiver_sheet(
         "weeks": weeks,
         "budget_remaining": budget_remaining,
         "rows": [r.to_dict() for r in rows],
+        "plan": plan,
         "unmatched": [],
     }
 
