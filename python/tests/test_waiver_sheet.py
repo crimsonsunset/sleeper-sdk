@@ -230,3 +230,14 @@ def test_reason_names_the_first_week_the_add_improves_the_lineup():
     roster = [sp("qb", "QB", 10, 10)]
     rows = build_sheet(roster, [sp("qb2", "QB", 5, 20)], ["QB"], W)
     assert "week 14" in rows[0].reason and "week 13" not in rows[0].reason
+
+
+def test_finish_lists_roster_and_free_agent_ids_for_news_readers():
+    from sleeper.agent.waiver_sheet import _finish
+    ctx = {"weeks": W, "this_week": 13, "trending": set()}
+    out = _finish(
+        ctx, header={}, roster=[sp("r1", "QB", 10, 10)], pool=[sp("f1", "QB", 20, 20)], stash=[],
+        roster_positions=["QB", "BN"], budget_remaining=None, states={}, top=5, unmatched=[],
+    )
+    assert [p["player_id"] for p in out["roster"]] == ["r1"]
+    assert out["free_agent_ids"] == ["f1"]

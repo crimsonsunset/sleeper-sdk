@@ -226,6 +226,8 @@ def _finish(ctx, *, header: dict, roster, pool, stash, roster_positions, budget_
         # Who is on the team, so a news reader can watch them too.
         "roster": [{"player_id": p.player_id, "name": p.name, "position": p.position, "team": p.team}
                    for p in list(roster) + list(stash)],
+        # Ids a news reader can call "free in this league".
+        "free_agent_ids": [p.player_id for p in pool],
     }
 
 
