@@ -102,3 +102,11 @@ def test_every_yahoo_player_in_a_real_dump_matches_or_is_explained():
     assert len(misses) <= 2, misses
     for name in ("Kirk Cousins", "Chig Okonkwo", "Rachaad White", "Broncos", "Ja'Marr Chase"):
         assert resolved[name][0], name
+
+
+def test_defense_name_with_digits_matches_without_a_team_code():
+    assert defense_id("49ers") == "SF"
+    assert defense_id("San Francisco 49ers") == "SF"
+    assert defense_id("Niners") == "SF"
+    assert defense_id("Dodgers") is None  # ends in "ers" but is not the 49ers
+    assert INDEX.resolve("49ers", "DEF")[0] == "SF"

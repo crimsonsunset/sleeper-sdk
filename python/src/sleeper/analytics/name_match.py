@@ -59,15 +59,29 @@ def normalize_team(team: Optional[str]) -> str:
     return TEAM_ALIASES.get(t, t)
 
 
+def _team_key(text: Optional[str]) -> str:
+    """Lowercase letters and digits only. Unlike `normalize_name`, digits stay, so "49ers" holds."""
+    ascii_only = "".join(
+        ch for ch in unicodedata.normalize("NFKD", text or "") if not unicodedata.combining(ch)
+    )
+    return re.sub(r"[^a-z0-9]", "", ascii_only.lower())
+
+
 def defense_id(name: Optional[str], team: Optional[str] = None) -> Optional[str]:
-    """Sleeper's defense id (the team code) from a team code, nickname or city."""
+    """Sleeper's defense id (the team code) from a team code, nickname or city.
+
+    The input and every alias go through the same digit-keeping key, so "49ers" and
+    "San Francisco 49ers" match without a team code.
+    """
     code = normalize_team(team)
     if code in TEAM_NAMES:
         return code
-    key = normalize_name(name).replace(" ", "")
+    key = _team_key(name)
+    if not key:
+        return None
     for tid, names in TEAM_NAMES.items():
-        if key == tid.lower() or any(key == n.replace(" ", "") or key.endswith(n.replace(" ", ""))
-                                     for n in names):
+        aliases = [_team_key(n) for n in names]
+        if key == tid.lower() or any(key == a or key.endswith(a) for a in aliases):
             return tid
     return None
 

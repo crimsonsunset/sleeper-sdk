@@ -78,36 +78,88 @@ class WaiverRow:
         return out
 
 
+def _flex_sets_cross(slots: Sequence[str]) -> bool:
+    """True when two multi-position slots overlap without one containing the other
+    (WRRB_FLEX with REC_FLEX). Greedy narrowest-first is only exact without that."""
+    sets = [SLOT_ELIGIBILITY[s.upper()] for s in slots
+            if len(SLOT_ELIGIBILITY.get(s.upper(), ())) > 1]
+    return any(a & b and not (a <= b or b <= a)
+               for i, a in enumerate(sets) for b in sets[i + 1:])
+
+
 def best_lineup_total(players: Sequence[SheetPlayer], slots: Sequence[str], week: int) -> float:
-    """Highest total the players can start in `week`, filling narrowest slots first."""
+    """Highest total the players can start in `week`.
+
+    Nested slots (QB/RB/WR/TE/K/DEF inside FLEX inside SUPER_FLEX): fill narrowest first, each
+    taking the best unused eligible player, which is exact. Crossing flex slots: fill the
+    single-position slots the same way (always exact: swapping a better same-position player
+    into a dedicated slot never lowers the total), then search the flex slots exhaustively over
+    the few players who could fill them.
+    """
     used: set[str] = set()
     total = 0.0
     pool = sorted(players, key=lambda p: -p.points.get(week, 0.0))
+    crossing = _flex_sets_cross(slots)
+    flex: list[frozenset] = []
     for i in slot_fill_order(slots):
         elig = SLOT_ELIGIBILITY.get(slots[i].upper())
         if not elig:
+            continue
+        if crossing and len(elig) > 1:
+            flex.append(elig)
             continue
         pick = next((p for p in pool if p.player_id not in used and p.position in elig), None)
         if pick is not None:
             used.add(pick.player_id)
             total += pick.points.get(week, 0.0)
+    if flex:
+        total += _best_flex_total(flex, [p for p in pool if p.player_id not in used], week)
     return total
+
+
+def _best_flex_total(flex: list[frozenset], pool: Sequence[SheetPlayer], week: int) -> float:
+    """Exact best total for a few flex slots. Only the top `len(flex)` remaining players at each
+    position can matter, so the search stays small (3 flex slots: at most 12 candidates)."""
+    cands: list[SheetPlayer] = []
+    per_pos: dict[str, int] = {}
+    for p in pool:  # pool is sorted best first
+        if any(p.position in s for s in flex) and per_pos.get(p.position, 0) < len(flex):
+            per_pos[p.position] = per_pos.get(p.position, 0) + 1
+            cands.append(p)
+    best = 0.0
+
+    def go(i: int, taken: frozenset, total: float) -> None:
+        nonlocal best
+        if i == len(flex):
+            best = max(best, total)
+            return
+        go(i + 1, taken, total)
+        for p in cands:
+            if p.player_id not in taken and p.position in flex[i]:
+                go(i + 1, taken | {p.player_id}, total + p.points.get(week, 0.0))
+
+    go(0, frozenset(), 0.0)
+    return best
 
 
 def _season_total(players: Sequence[SheetPlayer], slots: Sequence[str], weeks: Sequence[int]) -> float:
     return sum(best_lineup_total(players, slots, w) for w in weeks)
 
 
-def faab_bid(per_game_gain: float, budget_remaining: int) -> Optional[dict]:
+def faab_bid(per_game_gain: float, budget_remaining: int, discount: float = 1.0) -> Optional[dict]:
     """Suggested bid with a range, or None when the league has no budget.
 
     Preferred: `max(1, min(round(gain * 9), round(budget / 3)))` on per-game
-    gain (nfl-fantasy-optimizer). Range and walk-away: preferred - 1, x1.25,
+    gain (nfl-fantasy-optimizer). `discount` then scales that capped bid (0.5 for
+    an injured player), rounded, never below $1, so a discount still bites when
+    the healthy bid hit the cap. Range and walk-away: preferred - 1, x1.25,
     x1.5 (fantasy-football-gm). Everything capped at the remaining budget.
     """
     if budget_remaining is None or budget_remaining <= 0:
         return None
     preferred = max(1, min(round(per_game_gain * BID_PER_POINT), round(budget_remaining / 3)))
+    if discount != 1.0:
+        preferred = max(1, round(preferred * discount))
     preferred = min(preferred, budget_remaining)
     high = min(budget_remaining, max(preferred, math.ceil(preferred * 1.25)))
     walk = min(budget_remaining, max(high, math.ceil(preferred * 1.5)))
@@ -183,6 +235,7 @@ def build_plan(
         moves.append({"add": row.name, "add_id": row.player_id, "drop": row.drop,
                       "drop_id": row.drop_id, "gain_week": row.gain_week,
                       "gain_ros": row.gain_ros, "waiver_state": row.waiver_state})
+        # drop_id None means an open spot was used: nobody leaves.
         current = [p for p in current if p.player_id != row.drop_id] + [by_id[row.player_id]]
         undroppable.add(row.player_id)
         remaining = [p for p in remaining if p.player_id != row.player_id]
@@ -231,29 +284,34 @@ def build_sheet(
     undroppable = undroppable or set()
 
     base = list(roster) + stash
-    base_week = best_lineup_total(base, slots, this_week)
-    base_ros = _season_total(base, slots, weeks)
+    base_by_week = {w: best_lineup_total(base, slots, w) for w in weeks}
+    base_ros = sum(base_by_week.values())
+    # An open roster spot means the add can keep everyone: try that before any drop.
+    has_room = len(roster) < roster_capacity(roster_positions)
 
-    rows: list[tuple[float, float, SheetPlayer, SheetPlayer]] = []
+    rows: list[tuple[float, float, SheetPlayer, Optional[SheetPlayer], Optional[int]]] = []
     for fa in pool:
         state = waiver_states.get(fa.player_id, "free")
         if state == "locked" or not any(fa.points.get(w, 0.0) > 0 for w in weeks):
             continue
-        best: Optional[tuple[float, float, SheetPlayer]] = None
+        options: list[Optional[SheetPlayer]] = [None] if has_room else []
+        options += [d for d in roster if d.player_id not in undroppable]
+        best: Optional[tuple[float, Optional[SheetPlayer], dict]] = None
         best_key: Optional[tuple[float, float]] = None
-        for drop in roster:
-            if drop.player_id in undroppable:
-                continue
-            after = [p for p in base if p.player_id != drop.player_id] + [fa]
-            gain_ros = _season_total(after, slots, weeks) - base_ros
-            # Equal lineup gain: drop the player worth least on his own.
-            key = (round(gain_ros, 6), -sum(drop.points.get(w, 0.0) for w in weeks))
+        for drop in options:
+            after = [p for p in base if drop is None or p.player_id != drop.player_id] + [fa]
+            by_week = {w: best_lineup_total(after, slots, w) - base_by_week[w] for w in weeks}
+            gain_ros = sum(by_week.values())
+            # Equal lineup gain: keep everyone, else drop the player worth least on his own.
+            cost = 0.0 if drop is None else sum(drop.points.get(w, 0.0) for w in weeks)
+            key = (round(gain_ros, 6), -cost)
             if best_key is None or key > best_key:
-                gain_week = best_lineup_total(after, slots, this_week) - base_week
-                best, best_key = (gain_ros, gain_week, drop), key
+                best, best_key = (gain_ros, drop, by_week), key
         if best is None or best[0] <= MIN_GAIN:
             continue
-        rows.append((best[0], best[1], fa, best[2]))
+        gain_ros, drop, by_week = best
+        helps_from = next((w for w in weeks if by_week[w] > MIN_GAIN), None)
+        rows.append((gain_ros, by_week[this_week], fa, drop, helps_from))
 
     rows.sort(key=lambda r: -r[0])
     if max_per_position:
@@ -265,27 +323,33 @@ def build_sheet(
                 capped.append(r)
         rows = capped
     out: list[WaiverRow] = []
-    for rank, (gain_ros, gain_week, fa, drop) in enumerate(rows[:top], start=1):
+    for rank, (gain_ros, gain_week, fa, drop, helps_from) in enumerate(rows[:top], start=1):
         state = waiver_states.get(fa.player_id, "free")
         action = "claim" if state == "waivers" else "free-add"
         per_game = gain_ros / _games_left(fa, weeks)
-        if fa.injury_status:
-            # ponytail: halve the bid on anyone carrying an injury tag; return
-            # dates slip. A real model would weight by designation.
-            per_game /= 2
-        bid = faab_bid(per_game, budget_remaining) if action == "claim" and budget_remaining is not None else None
+        # ponytail: halve the bid on anyone carrying an injury tag; return dates
+        # slip. A real model would weight by designation.
+        discount = 0.5 if fa.injury_status else 1.0
+        bid = (faab_bid(per_game, budget_remaining, discount)
+               if action == "claim" and budget_remaining is not None else None)
         first_week = next((w for w in weeks if fa.points.get(w, 0.0) > 0), None)
-        if gain_week > 0:
+        if gain_week > MIN_GAIN:
             reason = f"starts in week {this_week} (+{gain_week:.1f})"
         elif fa.injury_status and first_week:
             reason = f"{fa.injury_status}, projected back week {first_week} (+{gain_ros:.1f} from then)"
         else:
-            reason = f"starts from week {first_week} (+{gain_ros:.1f} over {len(weeks)} weeks)"
+            reason = f"improves the lineup from week {helps_from} (+{gain_ros:.1f} over {len(weeks)} weeks)"
         out.append(WaiverRow(
             rank=rank, player_id=fa.player_id, name=fa.name, position=fa.position, team=fa.team,
-            action=action, waiver_state=state, drop=drop.name, drop_id=drop.player_id,
+            action=action, waiver_state=state,
+            drop=drop.name if drop else None, drop_id=drop.player_id if drop else None,
             gain_week=round(gain_week, 1), gain_ros=round(gain_ros, 1), bid=bid,
             trending=fa.player_id in trending, reason=reason,
             injury_status=fa.injury_status, first_week=first_week,
         ))
     return out
+
+
+def roster_capacity(roster_positions: Sequence[str]) -> int:
+    """Active roster spots: every listed slot except injured reserve and taxi."""
+    return sum(1 for s in roster_positions if s.upper() not in ("IR", "TAXI"))

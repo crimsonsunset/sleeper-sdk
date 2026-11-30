@@ -26,8 +26,8 @@ def full_roster():
         sp("rb1", "RB", 14, 14), sp("rb2", "RB", 10, 10),
         sp("wr1", "WR", 13, 13), sp("wr2", "WR", 9, 9), sp("wr3", "WR", 8, 8),
         sp("te1", "TE", 8, 8), sp("k1", "K", 8, 8), sp("def1", "DEF", 7, 7),
-        sp("rb3", "RB", 5, 5), sp("wr4", "WR", 3, 3),
-    ]
+        sp("rb3", "RB", 5, 5), sp("wr4", "WR", 3, 3), sp("te2", "TE", 4, 4),
+    ]  # 13 players for 13 slots: full, so every add needs a drop
 
 
 def test_superflex_takes_best_non_qb_when_it_outscores_qb2():
@@ -190,3 +190,43 @@ def test_plan_never_reuses_a_drop_and_stops_when_gains_run_out():
     assert len(drops) == len(set(drops))
     assert all(m["gain_ros"] >= 3 for m in plan)
     assert plan[0]["add_id"] in {"rb9", "wr9"}
+
+
+def test_crossing_flex_slots_get_the_exact_best_lineup():
+    """WRRB_FLEX and REC_FLEX overlap without nesting; greedy picked WR20 for WRRB and TE1 for REC."""
+    players = [sp("wr", "WR", 20), sp("rb", "RB", 19), sp("te", "TE", 1)]
+    assert best_lineup_total(players, ["WRRB_FLEX", "REC_FLEX"], 13) == 39
+
+
+def test_crossing_flex_add_with_no_real_gain_is_not_reported():
+    roster = [sp("wr", "WR", 20, 20), sp("rb", "RB", 19, 19), sp("te", "TE", 1, 1)]
+    rows = build_sheet(roster, [sp("wr2", "WR", 18, 18)], ["WRRB_FLEX", "REC_FLEX"], W)
+    assert rows == []
+
+
+def test_open_roster_spot_keeps_everyone():
+    roster = [sp("qb", "QB", 10, 10)]
+    rows = build_sheet(roster, [sp("wr", "WR", 20, 20)], ["QB", "WR", "BN"], W)
+    assert rows[0].drop is None and rows[0].drop_id is None
+    assert rows[0].gain_ros == 40.0
+    plan = build_plan(roster, [sp("wr", "WR", 20, 20)], ["QB", "WR", "BN"], W)
+    assert plan[0]["drop_id"] is None
+
+
+def test_full_roster_still_needs_a_drop():
+    rows = build_sheet(full_roster(), [sp("rb9", "RB", 12, 12)], SUPERFLEX, W)
+    assert rows[0].drop_id is not None
+
+
+def test_injury_discount_applies_after_the_cap():
+    healthy = faab_bid(50.0, 90)
+    hurt = faab_bid(50.0, 90, discount=0.5)
+    assert healthy["preferred"] == 30
+    assert hurt["preferred"] == 15
+    assert faab_bid(0.01, 90, discount=0.5)["preferred"] == 1
+
+
+def test_reason_names_the_first_week_the_add_improves_the_lineup():
+    roster = [sp("qb", "QB", 10, 10)]
+    rows = build_sheet(roster, [sp("qb2", "QB", 5, 20)], ["QB"], W)
+    assert "week 14" in rows[0].reason and "week 13" not in rows[0].reason
