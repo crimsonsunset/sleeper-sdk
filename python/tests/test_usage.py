@@ -61,3 +61,11 @@ def test_signals_cover_the_target_weeks_and_quote_the_numbers():
     assert "35%→95%" in up["quote"]
     # A snap-share collapse is likely an in-game injury, so it is low confidence.
     assert down["confidence"] == "low" and down["magnitude"] < 0
+
+
+def test_missing_snap_data_is_not_a_collapse():
+    from dataclasses import replace
+    rows = weeks("wr", "WR", [0.8] * 6, [0.3] * 5 + [0.05], name="No Snaps")
+    deltas = [replace(d, snap_now=None, snap_before=None) for d in usage_deltas(rows, 6, recent=1)]
+    down = next(s for s in usage_signals(deltas, [7]) if s["kind"] == "role_down")
+    assert down["confidence"] == "medium"

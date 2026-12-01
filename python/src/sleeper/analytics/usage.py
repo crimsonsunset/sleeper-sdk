@@ -166,7 +166,7 @@ def usage_signals(deltas: Sequence[UsageDelta], target_weeks: Sequence[int], top
     out: list[dict] = []
     for d, kind in [(x, "role_up") for x in up] + [(x, "role_down") for x in down]:
         move = _move(d)
-        collapsed = kind == "role_down" and (d.snap_now or 0) < 0.25
+        collapsed = kind == "role_down" and d.snap_now is not None and d.snap_now < 0.25
         out.append({
             "player_id": d.sleeper_id, "name": d.name, "kind": kind,
             "weeks": list(target_weeks), "magnitude": round(move * MAGNITUDE_PER_SHARE, 3),

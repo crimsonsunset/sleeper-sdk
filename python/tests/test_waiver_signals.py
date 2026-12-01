@@ -46,6 +46,25 @@ def test_steps_up_with_no_projection_gets_a_floor():
     assert apply_to_points({}, news, "WR", [13])[13] == round(STEP_UP_FLOOR["WR"] * 1.2, 2)
 
 
+def test_steps_up_with_no_magnitude_still_gets_the_floor():
+    news = news_for({"player_id": "s", "kind": "steps_up", "weeks": [13]})["s"]
+    assert apply_to_points({}, news, "WR", [13])[13] == STEP_UP_FLOOR["WR"]
+
+
+def test_role_up_never_gets_the_floor_or_joins_the_pool():
+    news = news_for({"player_id": "r", "kind": "role_up", "weeks": [13], "magnitude": 0.2})["r"]
+    assert apply_to_points({}, news, "WR", [13])[13] == 0.0
+    assert not news.steps_up
+
+
+def test_steps_up_floor_only_in_its_weeks():
+    news = news_for(
+        {"player_id": "s", "kind": "steps_up", "weeks": [14]},
+        {"player_id": "s", "kind": "role_up", "weeks": [13], "magnitude": 0.2},
+    )["s"]
+    assert apply_to_points({}, news, "WR", [13, 14]) == {13: 0.0, 14: STEP_UP_FLOOR["WR"]}
+
+
 def test_buzz_and_returns_change_nothing():
     news = news_for(
         {"player_id": "r", "kind": "buzz", "weeks": [13], "magnitude": 0.9},

@@ -226,13 +226,11 @@ def _team_kickoffs(ctx: Mapping[str, Any]) -> tuple[dict[str, int], set[str]]:
     return kickoff, playing
 
 
-_WAIVER_HOUR_UTC = 8
-
-
-def _last_weekday_ms(now_ms: int, weekday: int, hour_utc: int) -> int:
-    """The most recent `weekday` (Monday 0) at `hour_utc`, at or before `now_ms`."""
-    now = datetime.fromtimestamp(now_ms / 1000, timezone.utc)
-    at = now.replace(hour=hour_utc, minute=0, second=0, microsecond=0)
+def _last_waiver_run_ms(now_ms: int, weekday: int) -> int:
+    """The latest weekly waiver run at or before `now_ms`: `weekday` (Monday 0) at 3am ET, DST-aware."""
+    from zoneinfo import ZoneInfo
+    now = datetime.fromtimestamp(now_ms / 1000, ZoneInfo("America/New_York"))
+    at = now.replace(hour=3, minute=0, second=0, microsecond=0)
     at -= timedelta(days=(now.weekday() - weekday) % 7)
     if at > now:
         at -= timedelta(days=7)
@@ -310,8 +308,9 @@ def _finish(ctx, *, header: dict, roster, pool, stash, roster_positions, budget_
     `pending_claims` are claims already placed (output shape, each with `add_id` and
     `drop_id`), `pending_adds` the claimed players. Waiver rows score against the roster as it
     will be if they clear: each add takes a spot and is never offered as a drop, each drop
-    frees one. That way a second drop-less claim can't count the same open spot. Lineup fixes
-    stay on today's roster, since nobody pending can start yet.
+    frees one (a dropped reserve player leaves the stash too). That way a second drop-less claim
+    can't count the same open spot. Lineup fixes stay on today's roster and stash, since nobody
+    pending can start yet.
     """
     pending_claims = pending_claims or []
     pending_adds = pending_adds or []
@@ -319,14 +318,15 @@ def _finish(ctx, *, header: dict, roster, pool, stash, roster_positions, budget_
     coming = {p.player_id for p in pending_adds}
     after = [p for p in roster if p.player_id not in leaving] + pending_adds
     pool = [p for p in pool if p.player_id not in coming]
+    stash_after = [p for p in stash if p.player_id not in leaving]
     rows = build_sheet(
         after, pool, roster_positions, ctx["weeks"],
         budget_remaining=budget_remaining, waiver_states=states,
-        trending=ctx["trending"], stash=stash, undroppable=set(coming), top=top,
+        trending=ctx["trending"], stash=stash_after, undroppable=set(coming), top=top,
         max_per_position=MAX_PER_POSITION,
     )
     plan = build_plan(after, pool, roster_positions, ctx["weeks"], waiver_states=states,
-                      stash=stash, undroppable=set(coming))
+                      stash=stash_after, undroppable=set(coming))
     droppable = sorted((p for p in after if p.player_id not in coming),
                        key=lambda p: sum(p.points.get(w, 0.0) for w in ctx["weeks"]))
     return {
@@ -567,7 +567,7 @@ async def afetch_external_waiver_sheet(
     # ponytail: Yahoo's free-agent list does not say who is on waivers, so a player whose team
     # kicked off since the last Wednesday run (Yahoo's default, ~3am ET) counts as a claim.
     # Leagues with another waiver day need that day in the league JSON.
-    last_run = _last_weekday_ms(now, 2, _WAIVER_HOUR_UTC)
+    last_run = _last_waiver_run_ms(now, 2)
     for row in league.get("free_agents") or []:
         sp = match(row, "free_agents")
         if sp is None or sp.player_id in mine:

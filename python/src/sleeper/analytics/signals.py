@@ -85,7 +85,12 @@ class PlayerNews:
 
     @property
     def steps_up(self) -> bool:
-        return any(s.kind in ("steps_up", "role_up") for s in self.signals)
+        """Any ``steps_up`` signal, which puts an unprojected player in the candidate pool."""
+        return any(s.kind == "steps_up" for s in self.signals)
+
+    def steps_up_in(self, week: int) -> bool:
+        """A ``steps_up`` signal covers `week`, so an unprojected week gets the floor."""
+        return any(s.kind == "steps_up" and week in s.weeks for s in self.signals)
 
 
 def parse_signals(raw: Iterable[Mapping[str, Any]]) -> dict[str, PlayerNews]:
@@ -120,7 +125,7 @@ def apply_to_points(points: Mapping[int, float], news: Optional[PlayerNews], pos
         if scale is None:
             continue
         base = out.get(w, 0.0)
-        if base <= 0 and scale > 1.0 and news.steps_up:
+        if base <= 0 and scale > 0 and news.steps_up_in(w):
             base = STEP_UP_FLOOR.get(position, 0.0)
         out[w] = round(base * scale, 2)
     return out

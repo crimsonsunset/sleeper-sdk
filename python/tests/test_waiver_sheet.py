@@ -270,6 +270,17 @@ def test_pending_claim_takes_the_open_spot_so_later_rows_name_a_drop():
     assert out["pending_claims"] == pending
 
 
+def test_pending_drop_of_a_reserve_player_leaves_the_stash():
+    from sleeper.agent.waiver_sheet import _finish
+    ctx = {"weeks": W, "this_week": 13, "trending": set()}
+    star = sp("te_star", "TE", 0, 15)
+    kw = dict(ctx=ctx, header={}, roster=full_roster(), pool=[sp("te9", "TE", 10, 10)], stash=[star],
+              roster_positions=SUPERFLEX, budget_remaining=None, states={}, top=5, unmatched=[])
+    kept = _finish(**kw)
+    dropped = _finish(**kw, pending_claims=[{"add_id": "x", "drop_id": "te_star"}])
+    assert dropped["rows"][0]["gain_ros"] > kept["rows"][0]["gain_ros"]
+
+
 def test_pending_drop_frees_a_spot():
     from sleeper.agent.waiver_sheet import _finish
     ctx = {"weeks": W, "this_week": 13, "trending": set()}
@@ -297,10 +308,13 @@ def test_reason_names_link_to_their_player_pages():
 
 def test_last_weekday_is_the_previous_wednesday_run():
     from datetime import datetime, timezone
-    from sleeper.agent.waiver_sheet import _last_weekday_ms
+    from sleeper.agent.waiver_sheet import _last_waiver_run_ms
     tue = int(datetime(2026, 12, 1, 9, tzinfo=timezone.utc).timestamp() * 1000)
     wed_after = int(datetime(2026, 12, 2, 9, tzinfo=timezone.utc).timestamp() * 1000)
-    assert _last_weekday_ms(tue, 2, 8) == int(datetime(2026, 11, 25, 8, tzinfo=timezone.utc).timestamp() * 1000)
-    assert _last_weekday_ms(wed_after, 2, 8) == int(datetime(2026, 12, 2, 8, tzinfo=timezone.utc).timestamp() * 1000)
+    assert _last_waiver_run_ms(tue, 2) == int(datetime(2026, 11, 25, 8, tzinfo=timezone.utc).timestamp() * 1000)
+    assert _last_waiver_run_ms(wed_after, 2) == int(datetime(2026, 12, 2, 8, tzinfo=timezone.utc).timestamp() * 1000)
+    # Daylight time: 3am ET is 07:00 UTC, so 07:30 UTC is already past this Wednesday's run.
+    sep = int(datetime(2026, 9, 9, 7, 30, tzinfo=timezone.utc).timestamp() * 1000)
+    assert _last_waiver_run_ms(sep, 2) == int(datetime(2026, 9, 9, 7, tzinfo=timezone.utc).timestamp() * 1000)
     from sleeper.agent.waiver_sheet import _next_waiver_run_ms
     assert _next_waiver_run_ms(tue, 2) == int(datetime(2026, 12, 2, 8, tzinfo=timezone.utc).timestamp() * 1000)
