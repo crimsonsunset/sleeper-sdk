@@ -250,6 +250,37 @@ def test_finish_lists_roster_and_free_agent_ids_for_news_readers():
     assert out["free_agent_ids"] == ["f1"]
 
 
+def test_pending_claim_takes_the_open_spot_so_later_rows_name_a_drop():
+    from sleeper.agent.waiver_sheet import _finish
+    ctx = {"weeks": W, "this_week": 13, "trending": set()}
+    roster = [sp("qb", "QB", 10, 10), sp("wr", "WR", 5, 5), sp("wr2", "WR", 4, 4)]
+    claimed = sp("wr9", "WR", 12, 12)
+    kw = dict(ctx=ctx, header={}, roster=roster, pool=[claimed, sp("wr8", "WR", 11, 11)], stash=[],
+              roster_positions=["QB", "WR", "WR", "BN"], budget_remaining=None, states={}, top=5,
+              unmatched=[])
+    free = _finish(**kw)
+    assert free["open_spots"] == 1 and all(r.get("drop_id") is None for r in free["rows"])
+
+    pending = [{"add_id": "wr9", "transaction_id": "t1"}]
+    out = _finish(**kw, pending_claims=pending, pending_adds=[claimed])
+    assert out["open_spots"] == 0
+    assert [r["player_id"] for r in out["rows"]] == ["wr8"]
+    assert out["rows"][0]["drop_id"] == "wr2"
+    assert [o["id"] for o in out["drop_options"]] == ["wr2", "wr", "qb"]
+    assert out["pending_claims"] == pending
+
+
+def test_pending_drop_frees_a_spot():
+    from sleeper.agent.waiver_sheet import _finish
+    ctx = {"weeks": W, "this_week": 13, "trending": set()}
+    roster = [sp("qb", "QB", 10, 10), sp("wr", "WR", 5, 5)]
+    out = _finish(ctx, header={}, roster=roster, pool=[], stash=[],
+                  roster_positions=["QB", "WR"], budget_remaining=None, states={}, top=5,
+                  unmatched=[], pending_claims=[{"add_id": "x", "drop_id": "wr"}], pending_adds=[])
+    assert out["open_spots"] == 1
+    assert [o["id"] for o in out["drop_options"]] == ["qb"]
+
+
 def test_reason_names_link_to_their_player_pages():
     from types import SimpleNamespace as P
     from sleeper.agent.waiver_sheet import _mentioned_players

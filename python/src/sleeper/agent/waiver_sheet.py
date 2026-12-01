@@ -19,8 +19,15 @@ External league JSON:
       "budget_remaining": null,
       "roster": [{"name": "...", "position": "QB", "team": "GB", "status": ""}],
       "free_agents": [{"name": "...", "position": "RB", "team": "NYG",
-                       "waiver": false, "playerKey": "470.p.32417"}]
+                       "waiver": false, "playerKey": "470.p.32417"}],
+      "pending_claims": [{"transactionKey": "470.l.1.w.c.8_32417_40114", "add": "...",
+                          "addKey": "470.p.32417", "addPosition": "K", "addTeam": "TB",
+                          "dropKey": "470.p.40114", "faab": ""}]
     }
+
+`pending_claims` (optional) is OpenCLI `yahoo-fantasy get-pending-claims` output.
+Sleeper reads its own pending claims when `SLEEPER_TOKEN` is set. Either way a
+pending add takes a roster spot, so later rows don't count the same open spot.
 
 `playerKey` is optional. When present on a Yahoo row, the sheet links that
 player to his Yahoo page; otherwise it links to his Sleeper page.
@@ -32,6 +39,7 @@ step up to the pool.
 from __future__ import annotations
 
 import asyncio
+import os
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Optional
 
@@ -46,7 +54,13 @@ from sleeper.analytics.lineup_fixes import lineup_fixes
 from sleeper.analytics.name_match import Candidate, NameIndex, normalize_name
 from sleeper.analytics.signals import PlayerNews, apply_to_points, parse_signals, why_text
 from sleeper.analytics.start_sit import build_candidate
-from sleeper.analytics.waiver_sheet import SheetPlayer, build_plan, build_sheet, waiver_state
+from sleeper.analytics.waiver_sheet import (
+    SheetPlayer,
+    build_plan,
+    build_sheet,
+    roster_capacity,
+    waiver_state,
+)
 from sleeper.client import SleeperClient
 from sleeper.enrichment.projections import score_projection
 
@@ -277,21 +291,44 @@ def _with_step_ups(points: Mapping[str, dict], news: Mapping[str, PlayerNews]) -
     return out
 
 
+def _drop_option(p: SheetPlayer) -> dict:
+    return {"id": p.player_id, "name": p.name, "position": p.position, "team": p.team,
+            "depth": p.depth, "link": p.link}
+
+
 def _finish(ctx, *, header: dict, roster, pool, stash, roster_positions, budget_remaining,
             states, top: int, unmatched: list, signal_count: int = 0,
             signals_unmatched: Optional[list] = None,
-            lineup: Optional[list] = None) -> dict:
+            lineup: Optional[list] = None,
+            pending_claims: Optional[list[dict]] = None,
+            pending_adds: Optional[list[SheetPlayer]] = None) -> dict:
     """Sheet rows, plan, and (when `lineup` is given) this week's lineup fixes as one payload.
 
     `lineup` is the current starting lineup as (slot label, slot kind, player id) rows,
     see `analytics.lineup_fixes`.
+
+    `pending_claims` are claims already placed (output shape, each with `add_id` and
+    `drop_id`), `pending_adds` the claimed players. Waiver rows score against the roster as it
+    will be if they clear: each add takes a spot and is never offered as a drop, each drop
+    frees one. That way a second drop-less claim can't count the same open spot. Lineup fixes
+    stay on today's roster, since nobody pending can start yet.
     """
+    pending_claims = pending_claims or []
+    pending_adds = pending_adds or []
+    leaving = {c["drop_id"] for c in pending_claims if c.get("drop_id")}
+    coming = {p.player_id for p in pending_adds}
+    after = [p for p in roster if p.player_id not in leaving] + pending_adds
+    pool = [p for p in pool if p.player_id not in coming]
     rows = build_sheet(
-        roster, pool, roster_positions, ctx["weeks"],
+        after, pool, roster_positions, ctx["weeks"],
         budget_remaining=budget_remaining, waiver_states=states,
-        trending=ctx["trending"], stash=stash, top=top, max_per_position=MAX_PER_POSITION,
+        trending=ctx["trending"], stash=stash, undroppable=set(coming), top=top,
+        max_per_position=MAX_PER_POSITION,
     )
-    plan = build_plan(roster, pool, roster_positions, ctx["weeks"], waiver_states=states, stash=stash)
+    plan = build_plan(after, pool, roster_positions, ctx["weeks"], waiver_states=states,
+                      stash=stash, undroppable=set(coming))
+    droppable = sorted((p for p in after if p.player_id not in coming),
+                       key=lambda p: sum(p.points.get(w, 0.0) for w in ctx["weeks"]))
     return {
         **header,
         "week": ctx["this_week"],
@@ -299,6 +336,10 @@ def _finish(ctx, *, header: dict, roster, pool, stash, roster_positions, budget_
         "budget_remaining": budget_remaining,
         "rows": [r.to_dict() for r in rows],
         "plan": plan,
+        "pending_claims": pending_claims,
+        "open_spots": max(0, roster_capacity(roster_positions) - len(after)),
+        # Who a claim could drop, least rest-of-season value first: the drop menu.
+        "drop_options": [_drop_option(p) for p in droppable],
         "lineup_fixes": lineup_fixes(roster, stash, lineup, ctx["this_week"]) if lineup else [],
         "unmatched": unmatched,
         "signals_used": signal_count,
@@ -397,17 +438,63 @@ async def afetch_waiver_sheet(
     starters = list(mine.starters or [])
     lineup = [(s, s, starters[i] if i < len(starters) and starters[i] != "0" else None)
               for i, s in enumerate(slots)]
+    header = {"platform": "sleeper", "league": league.name, "league_id": league_id,
+              "roster_id": mine.roster_id, "owner_id": mine.owner_id,
+              "waiver_position": mine.settings.waiver_position if mine.settings else None,
+              "next_waiver_run": _next_waiver_run_ms(now, int(settings.get("waiver_day_of_week") or 2))}
+    claims: list[dict] = []
+    adds: list[SheetPlayer] = []
+    if os.environ.get("SLEEPER_TOKEN"):
+        try:
+            raw = await asyncio.to_thread(_read_pending_waivers, league_id, mine.roster_id)
+        except Exception as e:  # noqa: BLE001 - any auth/API failure only costs the pending view
+            header["pending_error"] = str(e)
+        else:
+            by_id = {p.player_id: p for p in roster + stash}
+            claims, adds = _sleeper_pending(ctx, points, news, raw, by_id)
     return _finish(
         ctx,
-        header={"platform": "sleeper", "league": league.name, "league_id": league_id,
-                "roster_id": mine.roster_id, "owner_id": mine.owner_id,
-                "waiver_position": mine.settings.waiver_position if mine.settings else None,
-                "next_waiver_run": _next_waiver_run_ms(now, int(settings.get("waiver_day_of_week") or 2))},
+        header=header,
         roster=roster, pool=pool, stash=stash, roster_positions=league.roster_positions or [],
         budget_remaining=budget_remaining, states=states, top=top, unmatched=[],
         signal_count=sum(len(n.signals) for n in news.values()), signals_unmatched=sig_unmatched,
-        lineup=lineup,
+        lineup=lineup, pending_claims=claims, pending_adds=adds,
     )
+
+
+def _read_pending_waivers(league_id: str, roster_id: int) -> list[dict]:
+    from sleeper.auth import SleeperAuthClient
+    with SleeperAuthClient() as auth:
+        return auth.get_pending_waivers(league_id, roster_id)
+
+
+def _claim(txn: str, leg: Optional[int], add: SheetPlayer, drop: Optional[SheetPlayer],
+           bid: Optional[int]) -> dict:
+    """One pending claim in the sheet payload."""
+    out = {"transaction_id": txn, "leg": leg, "bid": bid,
+           "add": add.name, "add_id": add.player_id, "add_link": add.link,
+           "add_position": add.position, "add_team": add.team, "add_depth": add.depth}
+    if drop:
+        out.update({"drop": drop.name, "drop_id": drop.player_id, "drop_link": drop.link,
+                    "drop_position": drop.position, "drop_team": drop.team, "drop_depth": drop.depth})
+    return out
+
+
+def _sleeper_pending(ctx, points, news, raw: list[dict],
+                     by_id: Mapping[str, SheetPlayer]) -> tuple[list[dict], list[SheetPlayer]]:
+    """Pending Sleeper claims as payload rows plus the claimed players. A claim whose player
+    the sheet can't place (no position it tracks) is skipped."""
+    claims: list[dict] = []
+    adds: list[SheetPlayer] = []
+    for t in raw:
+        for pid in t["adds"]:
+            add = _sheet_player(ctx, points, pid, news)
+            if add is None:
+                continue
+            drop = next((by_id[d] for d in t["drops"] if d in by_id), None)
+            claims.append(_claim(t["transaction_id"], t.get("leg"), add, drop, t.get("bid")))
+            adds.append(add)
+    return claims, adds
 
 
 def fetch_waiver_sheet(**kw) -> dict:
@@ -497,6 +584,26 @@ async def afetch_external_waiver_sheet(
             now_ms=now, last_waiver_run_ms=last_run, clear_days=0,
         )
 
+    claims: list[dict] = []
+    adds: list[SheetPlayer] = []
+    id_by_key = {key: pid for pid, key in keys.items()}
+    by_id = {p.player_id: p for p in roster + stash}
+    for row in league.get("pending_claims") or []:
+        add = match({"name": row.get("add"), "position": row.get("addPosition"),
+                     "team": row.get("addTeam"), "playerKey": row.get("addKey")}, "pending_claims")
+        if add is None:
+            continue
+        keys[add.player_id] = row.get("addKey") or ""
+        drop = by_id.get(id_by_key.get(row.get("dropKey") or "", ""))
+        faab = str(row.get("faab") or "")
+        claim = _claim(row.get("transactionKey") or "", None, add, drop,
+                       int(faab) if faab.isdigit() else None)
+        claim["add_key"] = row.get("addKey")
+        if drop:
+            claim["drop_key"] = row.get("dropKey")
+        claims.append(claim)
+        adds.append(add)
+
     budget = league.get("budget_remaining") if league.get("uses_faab") else None
     out = _finish(
         ctx,
@@ -505,7 +612,7 @@ async def afetch_external_waiver_sheet(
         roster=roster, pool=pool, stash=stash, roster_positions=roster_positions,
         budget_remaining=budget, states=states, top=top, unmatched=unmatched,
         signal_count=sum(len(n.signals) for n in news.values()), signals_unmatched=sig_unmatched,
-        lineup=lineup,
+        lineup=lineup, pending_claims=claims, pending_adds=adds,
     )
     # Yahoo writes take Yahoo player keys, not the Sleeper ids the math runs on.
     for fix in out["lineup_fixes"]:
@@ -514,6 +621,8 @@ async def afetch_external_waiver_sheet(
     for r in out["rows"]:
         r["key"] = keys.get(r["player_id"])
         r["drop_key"] = keys.get(r["drop_id"]) if r.get("drop_id") else None
+    for o in out["drop_options"]:
+        o["key"] = keys.get(o["id"])
     if unmapped_stats:
         out["unmapped_stats"] = unmapped_stats
     return out

@@ -26,6 +26,7 @@ Commands added:
   waiver-sheet     — FAs that raise the best lineup: drop, gain, FAAB bid
   usage-deltas     — snap/opportunity-share risers and fallers as news signals
   waiver-claim     — submit a waiver claim (preview/execute)
+  waiver-cancel    — cancel a pending waiver claim (preview/execute)
   drop             — drop a player (preview/execute)
   add              — FA add w/ optional drop (preview/execute)
   taxi-move        — move player to taxi (preview/execute)
@@ -522,6 +523,24 @@ def cmd_waiver_claim(args) -> None:
     _wrap("waiver-claim", _do, vars(args), args.json)
 
 
+def cmd_waiver_cancel(args) -> None:
+    """Cancel one of my pending waiver claims (preview by default, `--execute` to cancel)."""
+    def _do():
+        from sleeper.auth import SleeperAuthClient
+        ctx = build_context(args.username, args.league)
+        league_id = ctx["league"]["league_id"]
+        payload = {"league_id": league_id, "transaction_id": args.transaction, "leg": args.leg}
+        summary = f"Cancel waiver claim {args.transaction} in {ctx['league']['name']}"
+
+        def _do_write():
+            with SleeperAuthClient() as auth:
+                return auth.cancel_waiver_claim(league_id, args.transaction, args.leg)
+
+        return _exec_or_preview(args, command="waiver-cancel", payload=payload,
+                                summary=summary, executor=_do_write)
+    _wrap("waiver-cancel", _do, vars(args), args.json)
+
+
 def cmd_drop(args) -> None:
     def _do():
         from sleeper.auth import SleeperAuthClient
@@ -642,6 +661,8 @@ def cmd_execute(args) -> None:
                     add_player_id=p["add_player_id"], drop_player_id=p.get("drop_player_id"),
                     faab_bid=p.get("faab_bid", 0),
                 )
+            if cmd == "waiver-cancel":
+                return auth.cancel_waiver_claim(p["league_id"], p["transaction_id"], p["leg"])
             if cmd == "drop":
                 return auth.add_drop(p["league_id"], p["roster_id"], drop_player_id=p["drop_player_id"])
             if cmd == "add":
@@ -803,6 +824,13 @@ def add_subparsers(subparsers) -> dict:
     p.add_argument("--faab", type=int, default=0)
     p.add_argument("--execute", action="store_true")
     handlers["waiver-claim"] = cmd_waiver_claim
+
+    p = subparsers.add_parser("waiver-cancel", help="Cancel a pending waiver claim")
+    _common_user_league(p)
+    p.add_argument("--transaction", required=True, help="claim transaction_id")
+    p.add_argument("--leg", type=int, required=True, help="claim leg (week)")
+    p.add_argument("--execute", action="store_true")
+    handlers["waiver-cancel"] = cmd_waiver_cancel
 
     p = subparsers.add_parser("drop", help="Drop a player")
     _common_user_league(p)
