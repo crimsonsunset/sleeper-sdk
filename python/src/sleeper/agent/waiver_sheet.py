@@ -211,6 +211,9 @@ def _team_kickoffs(ctx: Mapping[str, Any]) -> tuple[dict[str, int], set[str]]:
     return kickoff, playing
 
 
+_WAIVER_HOUR_UTC = 8
+
+
 def _last_weekday_ms(now_ms: int, weekday: int, hour_utc: int) -> int:
     """The most recent `weekday` (Monday 0) at `hour_utc`, at or before `now_ms`."""
     now = datetime.fromtimestamp(now_ms / 1000, timezone.utc)
@@ -218,6 +221,17 @@ def _last_weekday_ms(now_ms: int, weekday: int, hour_utc: int) -> int:
     at -= timedelta(days=(now.weekday() - weekday) % 7)
     if at > now:
         at -= timedelta(days=7)
+    return int(at.timestamp() * 1000)
+
+
+def _next_waiver_run_ms(now_ms: int, weekday: int) -> int:
+    """The next weekly waiver run after `now_ms`: `weekday` (Monday 0) at 3am ET, DST-aware."""
+    from zoneinfo import ZoneInfo
+    now = datetime.fromtimestamp(now_ms / 1000, ZoneInfo("America/New_York"))
+    at = now.replace(hour=3, minute=0, second=0, microsecond=0)
+    at += timedelta(days=(weekday - now.weekday()) % 7)
+    if at <= now:
+        at += timedelta(days=7)
     return int(at.timestamp() * 1000)
 
 
@@ -386,7 +400,8 @@ async def afetch_waiver_sheet(
         ctx,
         header={"platform": "sleeper", "league": league.name, "league_id": league_id,
                 "roster_id": mine.roster_id, "owner_id": mine.owner_id,
-                "waiver_position": mine.settings.waiver_position if mine.settings else None},
+                "waiver_position": mine.settings.waiver_position if mine.settings else None,
+                "next_waiver_run": _next_waiver_run_ms(now, int(settings.get("waiver_day_of_week") or 2))},
         roster=roster, pool=pool, stash=stash, roster_positions=league.roster_positions or [],
         budget_remaining=budget_remaining, states=states, top=top, unmatched=[],
         signal_count=sum(len(n.signals) for n in news.values()), signals_unmatched=sig_unmatched,
@@ -464,7 +479,7 @@ async def afetch_external_waiver_sheet(
     # ponytail: Yahoo's free-agent list does not say who is on waivers, so a player whose team
     # kicked off since the last Wednesday run (Yahoo's default, ~3am ET) counts as a claim.
     # Leagues with another waiver day need that day in the league JSON.
-    last_run = _last_weekday_ms(now, 2, 8)
+    last_run = _last_weekday_ms(now, 2, _WAIVER_HOUR_UTC)
     for row in league.get("free_agents") or []:
         sp = match(row, "free_agents")
         if sp is None or sp.player_id in mine:
@@ -484,7 +499,8 @@ async def afetch_external_waiver_sheet(
     budget = league.get("budget_remaining") if league.get("uses_faab") else None
     out = _finish(
         ctx,
-        header={"platform": league.get("platform") or "external", "league": league.get("league")},
+        header={"platform": league.get("platform") or "external", "league": league.get("league"),
+                "next_waiver_run": _next_waiver_run_ms(now, 2)},
         roster=roster, pool=pool, stash=stash, roster_positions=roster_positions,
         budget_remaining=budget, states=states, top=top, unmatched=unmatched,
         signal_count=sum(len(n.signals) for n in news.values()), signals_unmatched=sig_unmatched,

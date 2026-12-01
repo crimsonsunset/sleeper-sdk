@@ -264,3 +264,5 @@ def test_last_weekday_is_the_previous_wednesday_run():
     wed_after = int(datetime(2026, 12, 2, 9, tzinfo=timezone.utc).timestamp() * 1000)
     assert _last_weekday_ms(tue, 2, 8) == int(datetime(2026, 11, 25, 8, tzinfo=timezone.utc).timestamp() * 1000)
     assert _last_weekday_ms(wed_after, 2, 8) == int(datetime(2026, 12, 2, 8, tzinfo=timezone.utc).timestamp() * 1000)
+    from sleeper.agent.waiver_sheet import _next_waiver_run_ms
+    assert _next_waiver_run_ms(tue, 2) == int(datetime(2026, 12, 2, 8, tzinfo=timezone.utc).timestamp() * 1000)
