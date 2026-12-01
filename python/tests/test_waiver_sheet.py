@@ -255,3 +255,12 @@ def test_reason_names_link_to_their_player_pages():
     found = _mentioned_players(ctx, "role growing (Erick All torn ACL)")
     assert found == [{"name": "Erick All", "link": "https://sleeper.com/nfl/players/erick-all-300"}]
     assert _mentioned_players(ctx, "no names here") == []
+
+
+def test_last_weekday_is_the_previous_wednesday_run():
+    from datetime import datetime, timezone
+    from sleeper.agent.waiver_sheet import _last_weekday_ms
+    tue = int(datetime(2026, 12, 1, 9, tzinfo=timezone.utc).timestamp() * 1000)
+    wed_after = int(datetime(2026, 12, 2, 9, tzinfo=timezone.utc).timestamp() * 1000)
+    assert _last_weekday_ms(tue, 2, 8) == int(datetime(2026, 11, 25, 8, tzinfo=timezone.utc).timestamp() * 1000)
+    assert _last_weekday_ms(wed_after, 2, 8) == int(datetime(2026, 12, 2, 8, tzinfo=timezone.utc).timestamp() * 1000)

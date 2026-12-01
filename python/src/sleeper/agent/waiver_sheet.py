@@ -32,7 +32,7 @@ step up to the pool.
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Optional
 
 from sleeper.analytics.external_scoring import (
@@ -193,6 +193,34 @@ def _mentioned_players(ctx: Mapping[str, Any], text: str) -> list[dict]:
     return list(found.values())
 
 
+def _team_kickoffs(ctx: Mapping[str, Any]) -> tuple[dict[str, int], set[str]]:
+    """Each team's latest kickoff this week or last, and the teams playing this week.
+
+    Last week's games count: a player whose team played after the last waiver run stays
+    claim-only until the next run, even once the NFL week has rolled over.
+    """
+    playing: set[str] = set()
+    for g in ctx["lock_games"]:
+        playing.update((g["home"], g["away"]))
+    kickoff: dict[str, int] = {}
+    for g in ctx.get("recent_games", ctx["lock_games"]):
+        if g.get("status") == "pre_game":
+            continue
+        for side in ("home", "away"):
+            kickoff[g[side]] = max(kickoff.get(g[side], 0), _kickoff_ms(g["date"]))
+    return kickoff, playing
+
+
+def _last_weekday_ms(now_ms: int, weekday: int, hour_utc: int) -> int:
+    """The most recent `weekday` (Monday 0) at `hour_utc`, at or before `now_ms`."""
+    now = datetime.fromtimestamp(now_ms / 1000, timezone.utc)
+    at = now.replace(hour=hour_utc, minute=0, second=0, microsecond=0)
+    at -= timedelta(days=(now.weekday() - weekday) % 7)
+    if at > now:
+        at -= timedelta(days=7)
+    return int(at.timestamp() * 1000)
+
+
 def _name_index(ctx: Mapping[str, Any]) -> NameIndex:
     return NameIndex.build(
         Candidate(player_id=pid, name=getattr(p, "full_name", None) or "", position=p.position or "",
@@ -340,17 +368,7 @@ async def afetch_waiver_sheet(
         if t.status == "complete":
             for pid in (t.drops or {}):
                 dropped_at[pid] = max(dropped_at.get(pid, 0), t.status_updated or t.created or 0)
-    kickoff: dict[str, int] = {}
-    playing: set[str] = set()
-    for g in ctx["lock_games"]:
-        playing.update((g["home"], g["away"]))
-    # Last week's games count too: a player whose team played after the last waiver run stays
-    # claim-only until the next run, even once the NFL week has rolled over.
-    for g in ctx.get("recent_games", ctx["lock_games"]):
-        if g.get("status") == "pre_game":
-            continue
-        for side in ("home", "away"):
-            kickoff[g[side]] = max(kickoff.get(g[side], 0), _kickoff_ms(g["date"]))
+    kickoff, playing = _team_kickoffs(ctx)
     states = {
         sp.player_id: waiver_state(
             dropped_at_ms=dropped_at.get(sp.player_id),
@@ -441,6 +459,12 @@ async def afetch_external_waiver_sheet(
     mine = {p.player_id for p in roster + stash}
     pool: list[SheetPlayer] = []
     states: dict[str, str] = {}
+    kickoff, playing = _team_kickoffs(ctx)
+    now = _now_ms()
+    # ponytail: Yahoo's free-agent list does not say who is on waivers, so a player whose team
+    # kicked off since the last Wednesday run (Yahoo's default, ~3am ET) counts as a claim.
+    # Leagues with another waiver day need that day in the league JSON.
+    last_run = _last_weekday_ms(now, 2, 8)
     for row in league.get("free_agents") or []:
         sp = match(row, "free_agents")
         if sp is None or sp.player_id in mine:
@@ -448,7 +472,14 @@ async def afetch_external_waiver_sheet(
         if row.get("playerKey"):
             keys[sp.player_id] = row["playerKey"]
         pool.append(sp)
-        states[sp.player_id] = "waivers" if row.get("waiver") else "free"
+        if "waiver" in row:
+            states[sp.player_id] = "waivers" if row["waiver"] else "free"
+            continue
+        states[sp.player_id] = waiver_state(
+            dropped_at_ms=None, team_kickoff_ms=kickoff.get(sp.team or ""),
+            team_on_bye=bool(sp.team) and sp.team not in playing,
+            now_ms=now, last_waiver_run_ms=last_run, clear_days=0,
+        )
 
     budget = league.get("budget_remaining") if league.get("uses_faab") else None
     out = _finish(
