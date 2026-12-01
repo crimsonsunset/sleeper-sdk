@@ -249,6 +249,55 @@ class SleeperAuthClient:
         })
         return data.get("league_transactions_filtered") or []
 
+    def get_pending_waivers(self, league_id: str, roster_id: int) -> list[dict]:
+        """One roster's pending waiver claims: `transaction_id`, `leg`, `adds`, `drops`, `bid`.
+
+        `adds` / `drops` are player id lists; `bid` is the FAAB bid or None.
+        """
+        query = """
+        query league_transactions_filtered(
+          $league_id: Snowflake!,
+          $type_filters: [String],
+          $status_filters: [String],
+          $roster_id_filters: [Int],
+          $limit: Int
+        ) {
+          league_transactions_filtered(
+            league_id: $league_id
+            type_filters: $type_filters
+            status_filters: $status_filters
+            roster_id_filters: $roster_id_filters
+            limit: $limit
+          ) {
+            transaction_id
+            status
+            leg
+            adds
+            drops
+            roster_ids
+            settings
+          }
+        }
+        """
+        data = self.gql("league_transactions_filtered", query, {
+            "league_id": league_id,
+            "type_filters": ["waiver"],
+            "status_filters": ["pending"],
+            "roster_id_filters": [int(roster_id)],
+            "limit": 50,
+        })
+        return [
+            {
+                "transaction_id": t["transaction_id"],
+                "leg": t.get("leg"),
+                "adds": [pid for pid, rid in (t.get("adds") or {}).items() if int(rid) == int(roster_id)],
+                "drops": [pid for pid, rid in (t.get("drops") or {}).items() if int(rid) == int(roster_id)],
+                "bid": (t.get("settings") or {}).get("waiver_bid"),
+            }
+            for t in data.get("league_transactions_filtered") or []
+            if t.get("status") == "pending"
+        ]
+
     # -- writes ------------------------------------------------------------
 
     def propose_trade(

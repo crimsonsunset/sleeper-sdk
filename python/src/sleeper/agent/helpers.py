@@ -58,7 +58,8 @@ async def _resolve_user_and_league(
     if not leagues:
         raise ValueError(f"No leagues for user {username}")
     if league_filter:
-        matched = [lg for lg in leagues if league_filter.lower() in (lg.name or "").lower()]
+        matched = [lg for lg in leagues if lg.league_id == league_filter
+                   or league_filter.lower() in (lg.name or "").lower()]
         if not matched:
             raise ValueError(
                 f"No league matches {league_filter!r}. Available: "

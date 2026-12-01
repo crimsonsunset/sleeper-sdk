@@ -49,6 +49,12 @@ class SheetPlayer:
     team: Optional[str] = None
     points: Mapping[int, float] = field(default_factory=dict)
     injury_status: Optional[str] = None
+    #: Player page on the league's own platform (Sleeper or Yahoo).
+    link: Optional[str] = None
+    #: Sourced news reason from `analytics.signals.why_text`, shown on the row.
+    why: Optional[dict] = None
+    #: Spot on his team's depth chart (1 = starter), None when unlisted.
+    depth: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -69,10 +75,18 @@ class WaiverRow:
     reason: str
     injury_status: Optional[str] = None
     first_week: Optional[int] = None
+    link: Optional[str] = None
+    why: Optional[dict] = None
+    drop_link: Optional[str] = None
+    drop_position: Optional[str] = None
+    drop_team: Optional[str] = None
+    depth: Optional[int] = None
+    drop_depth: Optional[int] = None
 
     def to_dict(self) -> dict:
         out = asdict(self)
-        for key in ("bid", "injury_status"):
+        for key in ("bid", "injury_status", "link", "why", "drop_link", "drop_position", "drop_team",
+                "depth", "drop_depth"):
             if out[key] is None:
                 del out[key]
         return out
@@ -232,8 +246,9 @@ def build_plan(
         if not rows or rows[0].gain_ros < MIN_PLAN_GAIN:
             break
         row = rows[0]
-        moves.append({"add": row.name, "add_id": row.player_id, "drop": row.drop,
-                      "drop_id": row.drop_id, "gain_week": row.gain_week,
+        moves.append({"add": row.name, "add_id": row.player_id, "add_link": row.link,
+                      "drop": row.drop, "drop_id": row.drop_id, "drop_link": row.drop_link,
+                      "gain_week": row.gain_week,
                       "gain_ros": row.gain_ros, "waiver_state": row.waiver_state})
         # drop_id None means an open spot was used: nobody leaves.
         current = [p for p in current if p.player_id != row.drop_id] + [by_id[row.player_id]]
@@ -346,6 +361,9 @@ def build_sheet(
             gain_week=round(gain_week, 1), gain_ros=round(gain_ros, 1), bid=bid,
             trending=fa.player_id in trending, reason=reason,
             injury_status=fa.injury_status, first_week=first_week,
+            link=fa.link, why=fa.why, drop_link=drop.link if drop else None,
+            drop_position=drop.position if drop else None, drop_team=drop.team if drop else None,
+            depth=fa.depth, drop_depth=drop.depth if drop else None,
         ))
     return out
 

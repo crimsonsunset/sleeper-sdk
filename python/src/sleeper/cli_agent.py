@@ -24,7 +24,9 @@ Commands added:
 
   waivers          — ranked FA pool
   waiver-sheet     — FAs that raise the best lineup: drop, gain, FAAB bid
+  usage-deltas     — snap/opportunity-share risers and fallers as news signals
   waiver-claim     — submit a waiver claim (preview/execute)
+  waiver-cancel    — cancel a pending waiver claim (preview/execute)
   drop             — drop a player (preview/execute)
   add              — FA add w/ optional drop (preview/execute)
   taxi-move        — move player to taxi (preview/execute)
@@ -347,20 +349,44 @@ def cmd_waiver_sheet(args) -> None:
     """Free agents that raise the best lineup, with drop, gain and FAAB bid."""
     def _do():
         from sleeper.agent.waiver_sheet import fetch_external_waiver_sheet, fetch_waiver_sheet
+        signals = None
+        if args.signals:
+            with open(args.signals) as fh:
+                signals = json.load(fh)
         if args.external:
             src = sys.stdin if args.external == "-" else open(args.external)
             with src:
                 league = json.load(src)
-            return fetch_external_waiver_sheet(league, top=args.top, week=args.week)
+            # One stdin: the relay puts signals inside the league JSON when it pipes it.
+            signals = signals if signals is not None else league.get("signals")
+            return fetch_external_waiver_sheet(league, top=args.top, week=args.week, signals=signals)
         return fetch_waiver_sheet(
             league_id=args.league_id, roster_id=args.roster_id,
             username=args.username, league_filter=args.league, top=args.top, week=args.week,
+            signals=signals,
         )
     _wrap("waiver-sheet", _do, {
         "username": args.username, "league": args.league,
         "league_id": args.league_id, "roster_id": args.roster_id, "top": args.top,
-        "week": args.week, "external": args.external,
+        "week": args.week, "external": args.external, "signals": args.signals,
     }, args.json)
+
+
+def cmd_usage_deltas(args) -> None:
+    """Usage risers and fallers vs each player's own average, as signals."""
+    def _do():
+        from sleeper.analytics.usage import load_usage, risers_and_fallers, usage_deltas, usage_signals
+        rows, last = load_usage(args.season, args.week)
+        deltas = usage_deltas(rows, last, recent=args.recent)
+        up, down = risers_and_fallers(deltas, args.top)
+        target = [last + 1 + i for i in range(args.ahead)]
+        return {
+            "season": args.season, "last_week": last, "target_weeks": target,
+            "risers": [d.as_dict() for d in up], "fallers": [d.as_dict() for d in down],
+            "signals": usage_signals(deltas, target, args.top),
+        }
+    _wrap("usage-deltas", _do, {"season": args.season, "week": args.week, "recent": args.recent,
+                                "top": args.top, "ahead": args.ahead}, args.json)
 
 
 def cmd_lineup(args) -> None:
@@ -446,13 +472,14 @@ def cmd_trade_respond(args) -> None:
 
 
 def cmd_lineup_set(args) -> None:
+    """Set the starting lineup (player ids in slot order) for `--week` or Sleeper's current week."""
     def _do():
         from sleeper.auth import SleeperAuthClient
         ctx = build_context(args.username, args.league)
         league_id = ctx["league"]["league_id"]
         roster_id = _resolve_my_roster_id(ctx)
         starters = [s.strip() for s in (args.starters or "").split(",") if s.strip()]
-        week = int(ctx.get("week") or 1)
+        week = int(args.week or ctx.get("week") or 1)
         payload = {
             "league_id": league_id,
             "roster_id": roster_id,
@@ -494,6 +521,24 @@ def cmd_waiver_claim(args) -> None:
         return _exec_or_preview(args, command="waiver-claim", payload=payload,
                                 summary=summary, executor=_do_write)
     _wrap("waiver-claim", _do, vars(args), args.json)
+
+
+def cmd_waiver_cancel(args) -> None:
+    """Cancel one of my pending waiver claims (preview by default, `--execute` to cancel)."""
+    def _do():
+        from sleeper.auth import SleeperAuthClient
+        ctx = build_context(args.username, args.league)
+        league_id = ctx["league"]["league_id"]
+        payload = {"league_id": league_id, "transaction_id": args.transaction, "leg": args.leg}
+        summary = f"Cancel waiver claim {args.transaction} in {ctx['league']['name']}"
+
+        def _do_write():
+            with SleeperAuthClient() as auth:
+                return auth.cancel_waiver_claim(league_id, args.transaction, args.leg)
+
+        return _exec_or_preview(args, command="waiver-cancel", payload=payload,
+                                summary=summary, executor=_do_write)
+    _wrap("waiver-cancel", _do, vars(args), args.json)
 
 
 def cmd_drop(args) -> None:
@@ -616,6 +661,8 @@ def cmd_execute(args) -> None:
                     add_player_id=p["add_player_id"], drop_player_id=p.get("drop_player_id"),
                     faab_bid=p.get("faab_bid", 0),
                 )
+            if cmd == "waiver-cancel":
+                return auth.cancel_waiver_claim(p["league_id"], p["transaction_id"], p["leg"])
             if cmd == "drop":
                 return auth.add_drop(p["league_id"], p["roster_id"], drop_player_id=p["drop_player_id"])
             if cmd == "add":
@@ -713,8 +760,23 @@ def add_subparsers(subparsers) -> dict:
     p.add_argument("--external", default=None, metavar="FILE",
                    help="Score a non-Sleeper league from a JSON file ('-' for stdin); "
                         "see sleeper.agent.waiver_sheet for the shape")
+    p.add_argument("--signals", default=None, metavar="FILE",
+                   help="News signals JSON list (see sleeper.analytics.signals). With "
+                        "--external, a 'signals' key in the league JSON works too")
     p.add_argument("--json", action="store_true", help="Emit JSON envelope")
     handlers["waiver-sheet"] = cmd_waiver_sheet
+
+    p = subparsers.add_parser(
+        "usage-deltas",
+        help="Snap and opportunity-share risers and fallers (needs sleeper-sdk[nfl-data])",
+    )
+    p.add_argument("--season", type=int, required=True)
+    p.add_argument("--week", type=int, default=None, help="Last week to read (default: latest with data)")
+    p.add_argument("--recent", type=int, default=1, help="Latest weeks compared against the earlier average")
+    p.add_argument("--top", type=int, default=15, help="Risers and fallers each")
+    p.add_argument("--ahead", type=int, default=2, help="Weeks after the last one the signals cover")
+    p.add_argument("--json", action="store_true", help="Emit JSON envelope")
+    handlers["usage-deltas"] = cmd_usage_deltas
 
     p = subparsers.add_parser("lineup", help="Current vs optimal starters")
     _common_user_league(p)
@@ -750,6 +812,8 @@ def add_subparsers(subparsers) -> dict:
     _common_user_league(p)
     p.add_argument("--starters", required=True,
                    help="Comma-separated player_ids in slot order")
+    p.add_argument("--week", type=int, default=None,
+                   help="NFL week to set (default: Sleeper's current week)")
     p.add_argument("--execute", action="store_true")
     handlers["lineup-set"] = cmd_lineup_set
 
@@ -760,6 +824,13 @@ def add_subparsers(subparsers) -> dict:
     p.add_argument("--faab", type=int, default=0)
     p.add_argument("--execute", action="store_true")
     handlers["waiver-claim"] = cmd_waiver_claim
+
+    p = subparsers.add_parser("waiver-cancel", help="Cancel a pending waiver claim")
+    _common_user_league(p)
+    p.add_argument("--transaction", required=True, help="claim transaction_id")
+    p.add_argument("--leg", type=int, required=True, help="claim leg (week)")
+    p.add_argument("--execute", action="store_true")
+    handlers["waiver-cancel"] = cmd_waiver_cancel
 
     p = subparsers.add_parser("drop", help="Drop a player")
     _common_user_league(p)

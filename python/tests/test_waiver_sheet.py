@@ -78,6 +78,13 @@ def test_add_that_starts_drops_the_cheapest_body():
     rows = build_sheet(full_roster(), [sp("rb9", "RB", 12, 12)], SUPERFLEX, W)
     assert len(rows) == 1
     assert rows[0].drop == "wr4"
+    assert rows[0].drop_position == "WR"
+
+
+def test_rows_carry_depth_chart_spots():
+    roster = [p if p.player_id != "wr4" else sp("wr4", "WR", 0, 0, depth=3) for p in full_roster()]
+    rows = build_sheet(roster, [sp("rb9", "RB", 12, 12, depth=2)], SUPERFLEX, W)
+    assert (rows[0].depth, rows[0].drop_depth) == (2, 3)
     # Before: RB 14+10, FLEX rb3 5. After: RB 14+12, FLEX rb2 10. +2 at RB2, +5 at FLEX.
     assert rows[0].gain_week == 7.0
     assert rows[0].gain_ros == 14.0
@@ -230,3 +237,84 @@ def test_reason_names_the_first_week_the_add_improves_the_lineup():
     roster = [sp("qb", "QB", 10, 10)]
     rows = build_sheet(roster, [sp("qb2", "QB", 5, 20)], ["QB"], W)
     assert "week 14" in rows[0].reason and "week 13" not in rows[0].reason
+
+
+def test_finish_lists_roster_and_free_agent_ids_for_news_readers():
+    from sleeper.agent.waiver_sheet import _finish
+    ctx = {"weeks": W, "this_week": 13, "trending": set()}
+    out = _finish(
+        ctx, header={}, roster=[sp("r1", "QB", 10, 10)], pool=[sp("f1", "QB", 20, 20)], stash=[],
+        roster_positions=["QB", "BN"], budget_remaining=None, states={}, top=5, unmatched=[],
+    )
+    assert [p["player_id"] for p in out["roster"]] == ["r1"]
+    assert out["free_agent_ids"] == ["f1"]
+
+
+def test_pending_claim_takes_the_open_spot_so_later_rows_name_a_drop():
+    from sleeper.agent.waiver_sheet import _finish
+    ctx = {"weeks": W, "this_week": 13, "trending": set()}
+    roster = [sp("qb", "QB", 10, 10), sp("wr", "WR", 5, 5), sp("wr2", "WR", 4, 4)]
+    claimed = sp("wr9", "WR", 12, 12)
+    kw = dict(ctx=ctx, header={}, roster=roster, pool=[claimed, sp("wr8", "WR", 11, 11)], stash=[],
+              roster_positions=["QB", "WR", "WR", "BN"], budget_remaining=None, states={}, top=5,
+              unmatched=[])
+    free = _finish(**kw)
+    assert free["open_spots"] == 1 and all(r.get("drop_id") is None for r in free["rows"])
+
+    pending = [{"add_id": "wr9", "transaction_id": "t1"}]
+    out = _finish(**kw, pending_claims=pending, pending_adds=[claimed])
+    assert out["open_spots"] == 0
+    assert [r["player_id"] for r in out["rows"]] == ["wr8"]
+    assert out["rows"][0]["drop_id"] == "wr2"
+    assert [o["id"] for o in out["drop_options"]] == ["wr2", "wr", "qb"]
+    assert out["pending_claims"] == pending
+
+
+def test_pending_drop_of_a_reserve_player_leaves_the_stash():
+    from sleeper.agent.waiver_sheet import _finish
+    ctx = {"weeks": W, "this_week": 13, "trending": set()}
+    star = sp("te_star", "TE", 0, 15)
+    kw = dict(ctx=ctx, header={}, roster=full_roster(), pool=[sp("te9", "TE", 10, 10)], stash=[star],
+              roster_positions=SUPERFLEX, budget_remaining=None, states={}, top=5, unmatched=[])
+    kept = _finish(**kw)
+    dropped = _finish(**kw, pending_claims=[{"add_id": "x", "drop_id": "te_star"}])
+    assert dropped["rows"][0]["gain_ros"] > kept["rows"][0]["gain_ros"]
+
+
+def test_pending_drop_frees_a_spot():
+    from sleeper.agent.waiver_sheet import _finish
+    ctx = {"weeks": W, "this_week": 13, "trending": set()}
+    roster = [sp("qb", "QB", 10, 10), sp("wr", "WR", 5, 5)]
+    out = _finish(ctx, header={}, roster=roster, pool=[], stash=[],
+                  roster_positions=["QB", "WR"], budget_remaining=None, states={}, top=5,
+                  unmatched=[], pending_claims=[{"add_id": "x", "drop_id": "wr"}], pending_adds=[])
+    assert out["open_spots"] == 1
+    assert [o["id"] for o in out["drop_options"]] == ["qb"]
+
+
+def test_reason_names_link_to_their_player_pages():
+    from types import SimpleNamespace as P
+    from sleeper.agent.waiver_sheet import _mentioned_players
+    ctx = {"players": {
+        "300": P(full_name="Erick All", position="TE", team="CIN"),
+        "301": P(full_name="Josh Allen", position="QB", team="BUF"),
+        "302": P(full_name="Josh Allen", position="QB", team=None),
+        "303": P(full_name="Josh Allen", position="DE", team="JAX"),
+    }}
+    found = _mentioned_players(ctx, "role growing (Erick All torn ACL)")
+    assert found == [{"name": "Erick All", "link": "https://sleeper.com/nfl/players/erick-all-300"}]
+    assert _mentioned_players(ctx, "no names here") == []
+
+
+def test_last_weekday_is_the_previous_wednesday_run():
+    from datetime import datetime, timezone
+    from sleeper.agent.waiver_sheet import _last_waiver_run_ms
+    tue = int(datetime(2026, 12, 1, 9, tzinfo=timezone.utc).timestamp() * 1000)
+    wed_after = int(datetime(2026, 12, 2, 9, tzinfo=timezone.utc).timestamp() * 1000)
+    assert _last_waiver_run_ms(tue, 2) == int(datetime(2026, 11, 25, 8, tzinfo=timezone.utc).timestamp() * 1000)
+    assert _last_waiver_run_ms(wed_after, 2) == int(datetime(2026, 12, 2, 8, tzinfo=timezone.utc).timestamp() * 1000)
+    # Daylight time: 3am ET is 07:00 UTC, so 07:30 UTC is already past this Wednesday's run.
+    sep = int(datetime(2026, 9, 9, 7, 30, tzinfo=timezone.utc).timestamp() * 1000)
+    assert _last_waiver_run_ms(sep, 2) == int(datetime(2026, 9, 9, 7, tzinfo=timezone.utc).timestamp() * 1000)
+    from sleeper.agent.waiver_sheet import _next_waiver_run_ms
+    assert _next_waiver_run_ms(tue, 2) == int(datetime(2026, 12, 2, 8, tzinfo=timezone.utc).timestamp() * 1000)
