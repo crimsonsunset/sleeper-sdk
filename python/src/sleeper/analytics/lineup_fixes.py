@@ -75,7 +75,7 @@ def lineup_fixes(
         fixes.append({
             "slot": label,
             "start_id": b.player_id, "start": b.name, "start_position": b.position,
-            "start_link": b.link,
+            "start_link": b.link, "start_depth": b.depth,
             "bench_id": pid, "bench": starter.name if starter else None,
             "bench_link": starter.link if starter else None,
             "gain": round(gain, 1),

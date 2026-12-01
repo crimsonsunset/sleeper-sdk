@@ -79,6 +79,12 @@ def test_add_that_starts_drops_the_cheapest_body():
     assert len(rows) == 1
     assert rows[0].drop == "wr4"
     assert rows[0].drop_position == "WR"
+
+
+def test_rows_carry_depth_chart_spots():
+    roster = [p if p.player_id != "wr4" else sp("wr4", "WR", 0, 0, depth=3) for p in full_roster()]
+    rows = build_sheet(roster, [sp("rb9", "RB", 12, 12, depth=2)], SUPERFLEX, W)
+    assert (rows[0].depth, rows[0].drop_depth) == (2, 3)
     # Before: RB 14+10, FLEX rb3 5. After: RB 14+12, FLEX rb2 10. +2 at RB2, +5 at FLEX.
     assert rows[0].gain_week == 7.0
     assert rows[0].gain_ros == 14.0

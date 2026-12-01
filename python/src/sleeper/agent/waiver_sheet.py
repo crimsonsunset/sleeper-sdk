@@ -170,6 +170,7 @@ def _sheet_player(ctx: Mapping[str, Any], points: Mapping[str, dict], pid: str,
         points=apply_to_points(points.get(pid, {}), mine, p.position, ctx["weeks"]),
         injury_status=getattr(p, "injury_status", None),
         link=link or sleeper_player_url(pid, name), why=why,
+        depth=getattr(p, "depth_chart_order", None),
     )
 
 

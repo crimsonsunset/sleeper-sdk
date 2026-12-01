@@ -53,6 +53,8 @@ class SheetPlayer:
     link: Optional[str] = None
     #: Sourced news reason from `analytics.signals.why_text`, shown on the row.
     why: Optional[dict] = None
+    #: Spot on his team's depth chart (1 = starter), None when unlisted.
+    depth: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -78,10 +80,13 @@ class WaiverRow:
     drop_link: Optional[str] = None
     drop_position: Optional[str] = None
     drop_team: Optional[str] = None
+    depth: Optional[int] = None
+    drop_depth: Optional[int] = None
 
     def to_dict(self) -> dict:
         out = asdict(self)
-        for key in ("bid", "injury_status", "link", "why", "drop_link", "drop_position", "drop_team"):
+        for key in ("bid", "injury_status", "link", "why", "drop_link", "drop_position", "drop_team",
+                "depth", "drop_depth"):
             if out[key] is None:
                 del out[key]
         return out
@@ -358,6 +363,7 @@ def build_sheet(
             injury_status=fa.injury_status, first_week=first_week,
             link=fa.link, why=fa.why, drop_link=drop.link if drop else None,
             drop_position=drop.position if drop else None, drop_team=drop.team if drop else None,
+            depth=fa.depth, drop_depth=drop.depth if drop else None,
         ))
     return out
 
