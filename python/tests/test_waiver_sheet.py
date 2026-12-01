@@ -241,3 +241,17 @@ def test_finish_lists_roster_and_free_agent_ids_for_news_readers():
     )
     assert [p["player_id"] for p in out["roster"]] == ["r1"]
     assert out["free_agent_ids"] == ["f1"]
+
+
+def test_reason_names_link_to_their_player_pages():
+    from types import SimpleNamespace as P
+    from sleeper.agent.waiver_sheet import _mentioned_players
+    ctx = {"players": {
+        "300": P(full_name="Erick All", position="TE", team="CIN"),
+        "301": P(full_name="Josh Allen", position="QB", team="BUF"),
+        "302": P(full_name="Josh Allen", position="QB", team=None),
+        "303": P(full_name="Josh Allen", position="DE", team="JAX"),
+    }}
+    found = _mentioned_players(ctx, "role growing (Erick All torn ACL)")
+    assert found == [{"name": "Erick All", "link": "https://sleeper.com/nfl/players/erick-all-300"}]
+    assert _mentioned_players(ctx, "no names here") == []

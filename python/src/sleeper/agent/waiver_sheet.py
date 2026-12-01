@@ -43,7 +43,7 @@ from sleeper.analytics.external_scoring import (
 )
 from sleeper.analytics.league_model import starting_slots
 from sleeper.analytics.lineup_fixes import lineup_fixes
-from sleeper.analytics.name_match import Candidate, NameIndex
+from sleeper.analytics.name_match import Candidate, NameIndex, normalize_name
 from sleeper.analytics.signals import PlayerNews, apply_to_points, parse_signals, why_text
 from sleeper.analytics.start_sit import build_candidate
 from sleeper.analytics.waiver_sheet import SheetPlayer, build_plan, build_sheet, waiver_state
@@ -99,6 +99,7 @@ async def _nfl_context(client: SleeperClient, week: Optional[int], today: Option
     season, lock_week = str(state.season), int(state.week)
     schedule = await client.projections.get_schedule(season)
     lock_games = [g for g in schedule if int(g.get("week") or 0) == lock_week]
+    recent_games = [g for g in schedule if lock_week - 1 <= int(g.get("week") or 0) <= lock_week]
     this_week = week or sheet_week(lock_week, lock_games, today or _today())
     weeks = list(range(this_week, LAST_WEEK + 1))
     players = await client.get_all_players()
@@ -106,11 +107,14 @@ async def _nfl_context(client: SleeperClient, week: Optional[int], today: Option
         client.projections.get_week(season, w, position=SHEET_POSITIONS) for w in weeks
     ))
     trending = await client.players.get_trending("add", lookback_hours=TRENDING_HOURS, limit=TRENDING_LIMIT)
-    return {
+    ctx = {
         "season": season, "lock_week": lock_week, "lock_games": lock_games,
+        "recent_games": recent_games,
         "this_week": this_week, "weeks": weeks, "players": players,
         "week_projs": week_projs, "trending": {t.player_id for t in trending},
     }
+    ctx["name_index"] = _name_index(ctx)
+    return ctx
 
 
 def _points_by_week(ctx: Mapping[str, Any], scoring: Mapping[str, float]) -> dict[str, dict[int, float]]:
@@ -158,12 +162,35 @@ def _sheet_player(ctx: Mapping[str, Any], points: Mapping[str, dict], pid: str,
     name = getattr(p, "full_name", None) or " ".join(x for x in (p.first_name, p.last_name) if x)
     name = name or pid
     mine = (news or {}).get(pid)
+    why = why_text(mine)
+    if why:
+        why["links"] = _mentioned_players(ctx, why["text"])
     return SheetPlayer(
         player_id=pid, name=name, position=p.position, team=p.team,
         points=apply_to_points(points.get(pid, {}), mine, p.position, ctx["weeks"]),
         injury_status=getattr(p, "injury_status", None),
-        link=link or sleeper_player_url(pid, name), why=why_text(mine),
+        link=link or sleeper_player_url(pid, name), why=why,
     )
+
+
+def _mentioned_players(ctx: Mapping[str, Any], text: str) -> list[dict]:
+    """Players named in a reason ("Erick All torn ACL"), each with his Sleeper page, so the
+    message can link every name it shows. Only a two- or three-word run that matches exactly one
+    active player counts; anything ambiguous stays plain text.
+
+    ponytail: scans word runs against the name index; a nickname or last-name-only mention is
+    not linked. Have the news dig return the teammate's id if that matters.
+    """
+    index = ctx.get("name_index") or _name_index(ctx)
+    words = text.replace("(", " ").replace(")", " ").replace(",", " ").split()
+    found: dict[str, dict] = {}
+    for size in (3, 2):
+        for i in range(len(words) - size + 1):
+            shown = " ".join(words[i:i + size])
+            active = [c for c in index.by_key.get(normalize_name(shown), []) if c.active]
+            if len(active) == 1 and not any(shown in k for k in found):
+                found[shown] = {"name": shown, "link": sleeper_player_url(active[0].player_id, active[0].name)}
+    return list(found.values())
 
 
 def _name_index(ctx: Mapping[str, Any]) -> NameIndex:
@@ -181,7 +208,7 @@ def resolve_signals(ctx: Mapping[str, Any], signals: Optional[list],
     names resolves these too. Returns (signals with ids, names that matched nobody)."""
     if not signals:
         return [], []
-    index = index or _name_index(ctx)
+    index = index or ctx.get("name_index") or _name_index(ctx)
     resolved: list[dict] = []
     unmatched: list[dict] = []
     for s in signals:
@@ -283,8 +310,8 @@ async def afetch_waiver_sheet(
             raise ValueError(f"No roster found in {league.name}")
         ctx = await _nfl_context(client, week, today)
         lock_week = ctx["lock_week"]
-        transactions = await client.leagues.get_transactions(league_id, max(1, lock_week - 1))
-        transactions += await client.leagues.get_transactions(league_id, lock_week)
+        transactions = [t for w in range(max(1, lock_week - 2), lock_week + 1)
+                        for t in await client.leagues.get_transactions(league_id, w)]
 
     resolved, sig_unmatched = resolve_signals(ctx, signals)
     news = parse_signals(resolved)
@@ -303,8 +330,11 @@ async def afetch_waiver_sheet(
     budget_remaining = int(budget_total) - used if settings.get("waiver_type") == 2 and budget_total else None
 
     now = _now_ms()
+    # ponytail: a failed claim can be rejected on the spot (player already playing), so only a
+    # completed claim marks a waiver run. A run where every claim failed is missed, which errs
+    # toward "claim"; read the league's waiver schedule if that ever bites.
     last_run = max((t.status_updated or 0 for t in transactions
-                    if t.type == "waiver" and t.status in ("complete", "failed")), default=0)
+                    if t.type == "waiver" and t.status == "complete"), default=0)
     dropped_at: dict[str, int] = {}
     for t in transactions:
         if t.status == "complete":
@@ -313,10 +343,14 @@ async def afetch_waiver_sheet(
     kickoff: dict[str, int] = {}
     playing: set[str] = set()
     for g in ctx["lock_games"]:
+        playing.update((g["home"], g["away"]))
+    # Last week's games count too: a player whose team played after the last waiver run stays
+    # claim-only until the next run, even once the NFL week has rolled over.
+    for g in ctx.get("recent_games", ctx["lock_games"]):
+        if g.get("status") == "pre_game":
+            continue
         for side in ("home", "away"):
-            playing.add(g[side])
-            if g.get("status") != "pre_game":
-                kickoff[g[side]] = _kickoff_ms(g["date"])
+            kickoff[g[side]] = max(kickoff.get(g[side], 0), _kickoff_ms(g["date"]))
     states = {
         sp.player_id: waiver_state(
             dropped_at_ms=dropped_at.get(sp.player_id),
@@ -373,7 +407,7 @@ async def afetch_external_waiver_sheet(
     if not scoring:
         raise ValueError("League JSON has no stat_modifiers to score with")
     roster_positions = yahoo_roster_positions(league.get("roster_slots") or "")
-    index = _name_index(ctx)
+    index = ctx["name_index"]
     resolved, sig_unmatched = resolve_signals(ctx, signals, index)
     news = parse_signals(resolved)
     points = _with_step_ups(_points_by_week(ctx, scoring), news)
