@@ -78,6 +78,7 @@ def test_add_that_starts_drops_the_cheapest_body():
     rows = build_sheet(full_roster(), [sp("rb9", "RB", 12, 12)], SUPERFLEX, W)
     assert len(rows) == 1
     assert rows[0].drop == "wr4"
+    assert rows[0].drop_position == "WR"
     # Before: RB 14+10, FLEX rb3 5. After: RB 14+12, FLEX rb2 10. +2 at RB2, +5 at FLEX.
     assert rows[0].gain_week == 7.0
     assert rows[0].gain_ros == 14.0

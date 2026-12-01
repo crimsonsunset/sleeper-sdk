@@ -76,10 +76,12 @@ class WaiverRow:
     link: Optional[str] = None
     why: Optional[dict] = None
     drop_link: Optional[str] = None
+    drop_position: Optional[str] = None
+    drop_team: Optional[str] = None
 
     def to_dict(self) -> dict:
         out = asdict(self)
-        for key in ("bid", "injury_status", "link", "why", "drop_link"):
+        for key in ("bid", "injury_status", "link", "why", "drop_link", "drop_position", "drop_team"):
             if out[key] is None:
                 del out[key]
         return out
@@ -355,6 +357,7 @@ def build_sheet(
             trending=fa.player_id in trending, reason=reason,
             injury_status=fa.injury_status, first_week=first_week,
             link=fa.link, why=fa.why, drop_link=drop.link if drop else None,
+            drop_position=drop.position if drop else None, drop_team=drop.team if drop else None,
         ))
     return out
 
