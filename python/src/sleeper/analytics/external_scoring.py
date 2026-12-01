@@ -83,13 +83,16 @@ def yahoo_scoring_settings(modifiers: Mapping[str, float]) -> tuple[dict[str, fl
     return settings, unmapped
 
 
+#: Yahoo flex slot labels to Sleeper slot names.
+YAHOO_SLOT_RENAME = {"W/R/T": "FLEX", "W/R": "WRRB_FLEX", "W/T": "REC_FLEX", "Q/W/R/T": "SUPER_FLEX"}
+
+
 def yahoo_roster_positions(slots: str) -> list[str]:
     """`"QBx1,RBx2,W/R/Tx1,BNx6"` -> Sleeper-style `roster_positions`."""
-    rename = {"W/R/T": "FLEX", "W/R": "WRRB_FLEX", "W/T": "REC_FLEX", "Q/W/R/T": "SUPER_FLEX"}
     out: list[str] = []
     for part in (slots or "").split(","):
         pos, _, count = part.strip().rpartition("x")
         if not pos:
             continue
-        out.extend([rename.get(pos, pos)] * int(count or 1))
+        out.extend([YAHOO_SLOT_RENAME.get(pos, pos)] * int(count or 1))
     return out

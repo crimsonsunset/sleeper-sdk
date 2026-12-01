@@ -36,10 +36,13 @@ from datetime import datetime, timezone
 from typing import Any, Mapping, Optional
 
 from sleeper.analytics.external_scoring import (
+    YAHOO_SLOT_RENAME,
     parse_modifiers,
     yahoo_roster_positions,
     yahoo_scoring_settings,
 )
+from sleeper.analytics.league_model import starting_slots
+from sleeper.analytics.lineup_fixes import lineup_fixes
 from sleeper.analytics.name_match import Candidate, NameIndex
 from sleeper.analytics.signals import PlayerNews, apply_to_points, parse_signals, why_text
 from sleeper.analytics.start_sit import build_candidate
@@ -206,7 +209,13 @@ def _with_step_ups(points: Mapping[str, dict], news: Mapping[str, PlayerNews]) -
 
 def _finish(ctx, *, header: dict, roster, pool, stash, roster_positions, budget_remaining,
             states, top: int, unmatched: list, signal_count: int = 0,
-            signals_unmatched: Optional[list] = None) -> dict:
+            signals_unmatched: Optional[list] = None,
+            lineup: Optional[list] = None) -> dict:
+    """Sheet rows, plan, and (when `lineup` is given) this week's lineup fixes as one payload.
+
+    `lineup` is the current starting lineup as (slot label, slot kind, player id) rows,
+    see `analytics.lineup_fixes`.
+    """
     rows = build_sheet(
         roster, pool, roster_positions, ctx["weeks"],
         budget_remaining=budget_remaining, waiver_states=states,
@@ -220,6 +229,7 @@ def _finish(ctx, *, header: dict, roster, pool, stash, roster_positions, budget_
         "budget_remaining": budget_remaining,
         "rows": [r.to_dict() for r in rows],
         "plan": plan,
+        "lineup_fixes": lineup_fixes(roster, stash, lineup, ctx["this_week"]) if lineup else [],
         "unmatched": unmatched,
         "signals_used": signal_count,
         "signals_unmatched": signals_unmatched or [],
@@ -316,13 +326,19 @@ async def afetch_waiver_sheet(
         )
         for sp in pool
     }
+    slots = starting_slots(league.roster_positions or [])
+    starters = list(mine.starters or [])
+    lineup = [(s, s, starters[i] if i < len(starters) and starters[i] != "0" else None)
+              for i, s in enumerate(slots)]
     return _finish(
         ctx,
         header={"platform": "sleeper", "league": league.name, "league_id": league_id,
-                "roster_id": mine.roster_id},
+                "roster_id": mine.roster_id, "owner_id": mine.owner_id,
+                "waiver_position": mine.settings.waiver_position if mine.settings else None},
         roster=roster, pool=pool, stash=stash, roster_positions=league.roster_positions or [],
         budget_remaining=budget_remaining, states=states, top=top, unmatched=[],
         signal_count=sum(len(n.signals) for n in news.values()), signals_unmatched=sig_unmatched,
+        lineup=lineup,
     )
 
 
@@ -336,6 +352,8 @@ def fetch_waiver_sheet(**kw) -> dict:
 
 #: Roster statuses that mean the player is on injured reserve, not active.
 _IR_STATUSES = frozenset({"IR", "IR-R", "PUP", "NA", "SUSP", "O-IR"})
+#: Yahoo slots that are not part of the starting lineup.
+_NON_LINEUP_SLOTS = frozenset({"BN", "IR", "IR+", "NA"})
 
 
 async def afetch_external_waiver_sheet(
@@ -372,10 +390,18 @@ async def afetch_external_waiver_sheet(
 
     roster: list[SheetPlayer] = []
     stash: list[SheetPlayer] = []
+    lineup: list[tuple[str, str, Optional[str]]] = []
+    keys: dict[str, str] = {}
     for row in league.get("roster") or []:
         sp = match(row, "roster")
+        slot = str(row.get("slot") or "").upper()
+        kind = YAHOO_SLOT_RENAME.get(slot, slot)
+        if kind and kind not in _NON_LINEUP_SLOTS:
+            lineup.append((slot, kind, sp.player_id if sp else None))
         if sp is None:
             continue
+        if row.get("playerKey"):
+            keys[sp.player_id] = row["playerKey"]
         status = str(row.get("status") or "").upper()
         (stash if status in _IR_STATUSES else roster).append(sp)
     mine = {p.player_id for p in roster + stash}
@@ -385,6 +411,8 @@ async def afetch_external_waiver_sheet(
         sp = match(row, "free_agents")
         if sp is None or sp.player_id in mine:
             continue
+        if row.get("playerKey"):
+            keys[sp.player_id] = row["playerKey"]
         pool.append(sp)
         states[sp.player_id] = "waivers" if row.get("waiver") else "free"
 
@@ -395,7 +423,15 @@ async def afetch_external_waiver_sheet(
         roster=roster, pool=pool, stash=stash, roster_positions=roster_positions,
         budget_remaining=budget, states=states, top=top, unmatched=unmatched,
         signal_count=sum(len(n.signals) for n in news.values()), signals_unmatched=sig_unmatched,
+        lineup=lineup,
     )
+    # Yahoo writes take Yahoo player keys, not the Sleeper ids the math runs on.
+    for fix in out["lineup_fixes"]:
+        fix["start_key"] = keys.get(fix["start_id"])
+        fix["bench_key"] = keys.get(fix["bench_id"]) if fix["bench_id"] else None
+    for r in out["rows"]:
+        r["key"] = keys.get(r["player_id"])
+        r["drop_key"] = keys.get(r["drop_id"]) if r.get("drop_id") else None
     if unmapped_stats:
         out["unmapped_stats"] = unmapped_stats
     return out

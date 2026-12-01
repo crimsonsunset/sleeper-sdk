@@ -471,13 +471,14 @@ def cmd_trade_respond(args) -> None:
 
 
 def cmd_lineup_set(args) -> None:
+    """Set the starting lineup (player ids in slot order) for `--week` or Sleeper's current week."""
     def _do():
         from sleeper.auth import SleeperAuthClient
         ctx = build_context(args.username, args.league)
         league_id = ctx["league"]["league_id"]
         roster_id = _resolve_my_roster_id(ctx)
         starters = [s.strip() for s in (args.starters or "").split(",") if s.strip()]
-        week = int(ctx.get("week") or 1)
+        week = int(args.week or ctx.get("week") or 1)
         payload = {
             "league_id": league_id,
             "roster_id": roster_id,
@@ -790,6 +791,8 @@ def add_subparsers(subparsers) -> dict:
     _common_user_league(p)
     p.add_argument("--starters", required=True,
                    help="Comma-separated player_ids in slot order")
+    p.add_argument("--week", type=int, default=None,
+                   help="NFL week to set (default: Sleeper's current week)")
     p.add_argument("--execute", action="store_true")
     handlers["lineup-set"] = cmd_lineup_set
 
