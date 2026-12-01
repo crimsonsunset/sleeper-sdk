@@ -78,6 +78,8 @@ def lineup_fixes(
             "start_link": b.link, "start_depth": b.depth,
             "bench_id": pid, "bench": starter.name if starter else None,
             "bench_link": starter.link if starter else None,
+            "bench_position": starter.position if starter else None,
+            "bench_depth": starter.depth if starter else None,
             "gain": round(gain, 1),
             "reason": _why(starter, b.points.get(week, 0.0), pts(pid)),
             "starters": [b.player_id if j == i else (p or "0") for j, (_, _, p) in enumerate(lineup)],
