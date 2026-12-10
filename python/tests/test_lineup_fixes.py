@@ -1,4 +1,4 @@
-from sleeper.analytics.lineup_fixes import lineup_fixes
+from sleeper.analytics.lineup_fixes import lineup_fixes, lineup_holes
 from sleeper.analytics.waiver_sheet import SheetPlayer
 
 W = 13
@@ -27,3 +27,11 @@ def test_fills_empty_slot_and_skips_coin_flips():
     fixes = lineup_fixes(roster, [], lineup, W)
     assert [(f["slot"], f["start_id"], f["reason"]) for f in fixes] == [("K", "k", "empty slot")]
     assert fixes[0]["starters"] == ["qb", "k"]
+
+
+def test_lineup_holes_flags_bye_starter_without_bench_fix():
+    roster = [_p("qb", "QB", 20), _p("rb1", "RB", 0), _p("wr1", "WR", 11), _p("flex", "WR", 0)]
+    lineup = [("QB", "QB", "qb"), ("RB", "RB", "rb1"), ("WR", "WR", "wr1"), ("FLEX", "FLEX", "flex")]
+    holes = lineup_holes(roster, [], lineup, W)
+    assert [h["slot"] for h in holes] == ["RB", "FLEX"]
+    assert "bye" in holes[0]["reason"] or "not projected" in holes[0]["reason"]

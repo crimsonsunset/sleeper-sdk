@@ -7,7 +7,7 @@ eligibility (`FLEX`).
 """
 from __future__ import annotations
 
-from typing import Optional, Sequence
+from typing import Mapping, Optional, Sequence
 
 from sleeper.analytics.league_model import SLOT_ELIGIBILITY
 from sleeper.analytics.waiver_sheet import SheetPlayer
@@ -15,6 +15,9 @@ from sleeper.analytics.waiver_sheet import SheetPlayer
 #: A swap must gain at least this many points this week. Projections that
 #: differ by less are a coin flip, not a fix.
 MIN_SWAP_GAIN = 1.0
+#: Starters below this projection count as an uncovered slot for wire fills.
+MIN_PLAYABLE = 0.5
+NON_PLAY = frozenset({"Out", "IR", "Doubtful"})
 
 
 def _why(starter: Optional[SheetPlayer], start_pts: float, cur_pts: float) -> str:
@@ -84,3 +87,98 @@ def lineup_fixes(
             "reason": _why(starter, b.points.get(week, 0.0), pts(pid)),
             "starters": [b.player_id if j == i else (p or "0") for j, (_, _, p) in enumerate(lineup)],
         })
+
+
+def _pts(by_id: Mapping[str, SheetPlayer], pid: Optional[str], week: int) -> float:
+    return by_id[pid].points.get(week, 0.0) if pid in by_id else 0.0
+
+
+def _unplayable(starter: Optional[SheetPlayer], week_pts: float) -> bool:
+    if starter and starter.injury_status in NON_PLAY:
+        return True
+    return week_pts < MIN_PLAYABLE
+
+
+def lineup_holes(
+    roster: Sequence[SheetPlayer],
+    stash: Sequence[SheetPlayer],
+    lineup: Sequence[tuple[str, str, Optional[str]]],
+    week: int,
+    *,
+    fixes: Optional[Sequence[dict]] = None,
+) -> list[dict]:
+    """Starting slots still empty for this week after bench swaps.
+
+    A hole is a starter who is out, on bye, or otherwise not expected to score,
+    with no `lineup_fixes` swap available from the bench.
+    """
+    if fixes is None:
+        fixes = lineup_fixes(roster, stash, lineup, week)
+    fixed_slots = {f["slot"] for f in fixes}
+    by_id = {p.player_id: p for p in [*roster, *stash]}
+    holes: list[dict] = []
+    for label, kind, pid in lineup:
+        if label in fixed_slots:
+            continue
+        starter = by_id.get(pid) if pid else None
+        cur = _pts(by_id, pid, week)
+        if not _unplayable(starter, cur):
+            continue
+        holes.append({
+            "slot": label,
+            "kind": kind,
+            "player_id": pid,
+            "name": starter.name if starter else None,
+            "reason": _why(starter, 0.0, cur),
+        })
+    return holes
+
+
+def wire_hole_fills(
+    holes: Sequence[dict],
+    pool: Sequence[SheetPlayer],
+    roster: Sequence[SheetPlayer],
+    stash: Sequence[SheetPlayer],
+    roster_positions: Sequence[str],
+    weeks: Sequence[int],
+    *,
+    waiver_states: Optional[Mapping[str, str]] = None,
+    budget_remaining: Optional[int] = None,
+    top: int = 10,
+) -> list[dict]:
+    """Free agents ranked to cover `lineup_holes`, best `gain_week` first.
+
+    Uses the same lineup delta as `build_sheet`, but only returns rows that
+    help this week and fit at least one open hole's eligibility.
+    """
+    if not holes or not weeks:
+        return []
+    # ponytail: import here so `waiver_sheet` can import `lineup_holes` without a cycle.
+    from sleeper.analytics.waiver_sheet import build_sheet
+
+    hole_kinds = {str(h["kind"]).upper() for h in holes}
+    elig: set[str] = set()
+    for kind in hole_kinds:
+        elig |= set(SLOT_ELIGIBILITY.get(kind, frozenset()))
+    rows = build_sheet(
+        list(roster), list(pool), roster_positions, list(weeks),
+        budget_remaining=budget_remaining, waiver_states=waiver_states or {},
+        stash=list(stash), top=50,
+    )
+    this_week = weeks[0]
+    out: list[dict] = []
+    for row in rows:
+        if row.position not in elig or row.gain_week < MIN_SWAP_GAIN:
+            continue
+        if row.waiver_state == "locked":
+            continue
+        fills = [
+            h["slot"] for h in holes
+            if row.position in SLOT_ELIGIBILITY.get(str(h["kind"]).upper(), frozenset())
+        ]
+        payload = row.to_dict()
+        payload["fills_slots"] = fills
+        payload["fill_week"] = this_week
+        out.append(payload)
+    out.sort(key=lambda r: (-r["gain_week"], -r["gain_ros"]))
+    return out[:top]
