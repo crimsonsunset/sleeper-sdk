@@ -50,7 +50,7 @@ from sleeper.analytics.external_scoring import (
     yahoo_scoring_settings,
 )
 from sleeper.analytics.league_model import starting_slots
-from sleeper.analytics.lineup_fixes import lineup_fixes
+from sleeper.analytics.lineup_fixes import lineup_fixes, lineup_holes, wire_hole_fills
 from sleeper.analytics.name_match import Candidate, NameIndex, normalize_name
 from sleeper.analytics.signals import PlayerNews, apply_to_points, parse_signals, why_text
 from sleeper.analytics.start_sit import build_candidate
@@ -329,6 +329,12 @@ def _finish(ctx, *, header: dict, roster, pool, stash, roster_positions, budget_
                       stash=stash_after, undroppable=set(coming))
     droppable = sorted((p for p in after if p.player_id not in coming),
                        key=lambda p: sum(p.points.get(w, 0.0) for w in ctx["weeks"]))
+    fixes = lineup_fixes(roster, stash, lineup, ctx["this_week"]) if lineup else []
+    holes = lineup_holes(roster, stash, lineup, ctx["this_week"], fixes=fixes) if lineup else []
+    fills = wire_hole_fills(
+        holes, pool, after, stash_after, roster_positions, ctx["weeks"],
+        waiver_states=states, budget_remaining=budget_remaining,
+    ) if lineup and holes else []
     return {
         **header,
         "week": ctx["this_week"],
@@ -340,7 +346,9 @@ def _finish(ctx, *, header: dict, roster, pool, stash, roster_positions, budget_
         "open_spots": max(0, roster_capacity(roster_positions) - len(after)),
         # Who a claim could drop, least rest-of-season value first: the drop menu.
         "drop_options": [_drop_option(p) for p in droppable],
-        "lineup_fixes": lineup_fixes(roster, stash, lineup, ctx["this_week"]) if lineup else [],
+        "lineup_fixes": fixes,
+        "lineup_holes": holes,
+        "hole_fills": fills,
         "unmatched": unmatched,
         "signals_used": signal_count,
         "signals_unmatched": signals_unmatched or [],
